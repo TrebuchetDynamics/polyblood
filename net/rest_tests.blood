@@ -1,0 +1,62 @@
+/// REST behaviour against a stubbed transport: no socket is opened here.
+namespace polyblood_net.rest_tests
+
+priv const T: str = "123"
+priv const BOOK: str = r#"{"market":"0x1","asset_id":"123","timestamp":"1798662350992","hash":"x","bids":[{"price":"0.01","size":"5"},{"price":"0.40","size":"10"}],"asks":[{"price":"0.99","size":"1"},{"price":"0.42","size":"25"}],"min_order_size":"5","tick_size":"0.01","neg_risk":false,"last_trade_price":"0.41"}"#
+
+priv fn error_for(status: u16, body: str) -> Option<polyblood_net.Error> {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/book", status, body)
+        match try polyblood_net.book(polyblood_net.Config {}, T) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+    }
+}
+
+test "a REST book is a live session with one snapshot" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/book", 200, BOOK)
+        let s = polyblood_net.book(polyblood_net.Config {}, T)?
+        assert s.is_live() && s.tokens[0].source_ms == 1_798_662_350_992
+        assert s.tokens[0].book.best(.Bid) is .Some(b) && b.price.to_text() == "0.4"
+        assert s.tokens[0].book.best(.Ask) is .Some(a) && a.price.to_text() == "0.42"
+    }
+}
+
+test "statuses map to errors a caller can act on" {
+    assert error_for(404, "{}") == .Some(.NotFound)
+    assert error_for(429, "") == .Some(.RateLimited)
+    assert error_for(500, "") == .Some(.Status { code: 500 })
+    assert error_for(503, "") == .Some(.Status { code: 503 })
+    assert error_for(200, "<html>oops</html>") is .Some(.Protocol { .. })
+    assert error_for(200, "{\"asset_id\":\"123\"}") is .Some(.Protocol { .. })
+    assert error_for(200, BOOK.replace("\"asset_id\":\"123\"", "\"asset_id\":\"999\"")) is .Some(.Protocol { .. })
+    assert polyblood_net.Error.RateLimited.is_retryable() && !polyblood_net.Error.NotFound.is_retryable()
+}
+
+test "token ids that are not digits never reach a URL" {
+    for bad in ["", "12a", "../x", "1 2", "0x12"] {
+        assert (try polyblood_net.check_token(bad)) is .Err(.InvalidArgument { .. })
+    }
+}
+
+test "history and trades keep upstream decimals and expose the next page" {
+    provide { http.Client.Stub(.empty()) } {
+        http.ClientStubCtrl.on_get("/v2/prices-history", 200, r#"{"data":[{"timestamp":1,"price":0.505},{"timestamp":2,"price":"0.12345678"}],"pagination":{"has_more":true,"next_cursor":"n"}}"#)
+        let h = polyblood_net.history(polyblood_net.Config {}, T, "1d", .None, 2)?
+        assert h.points[0].price == "0.505" && h.points[1].price == "0.12345678" && h.next_cursor == .Some("n")
+        http.ClientStubCtrl.on_get("/v2/trades", 200, r#"{"data":[{"side":"SELL","token_id":"9","size":13.15,"price":0.999,"timestamp":7,"outcome":"No"}],"pagination":{"has_more":false,"next_cursor":"n"}}"#)
+        let t = polyblood_net.trades(polyblood_net.Config {}, "0x1", 1)?
+        assert t.trades[0].shares == "13.15" && t.next_cursor is .None && t.trades[0].transaction_hash is .None
+    }
+}
+
+test "a subscription list must be non-empty, valid and free of repeats" {
+    assert (try polyblood_net.check_tokens([])) is .Err(.InvalidArgument { .. })
+    assert (try polyblood_net.check_tokens(["x"])) is .Err(.InvalidArgument { .. })
+    assert (try polyblood_net.check_tokens(["1", "1"])) is .Err(.InvalidArgument { .. })
+    polyblood_net.check_tokens(["1", "2"])?
+}
+
+test "the subscription frame lists every token once" {
+    let s = polyblood.Session.new(["1", "2"])
+    assert polyblood_net.subscribe_text(s.tokens) == "{\"assets_ids\":[\"1\",\"2\"],\"type\":\"market\",\"custom_feature_enabled\":true}"
+}

@@ -1,0 +1,315 @@
+/// The `polyblood.v1` JSON contract and the text views. One value feeds both.
+namespace polyblood_cli
+
+pub const SCHEMA: str = "polyblood.v1"
+
+/// Stable exit codes.
+pub const EXIT_OK: u8 = 0
+pub const EXIT_UNEXPECTED: u8 = 1
+pub const EXIT_USAGE: u8 = 2
+pub const EXIT_NETWORK: u8 = 3
+pub const EXIT_PROTOCOL: u8 = 4
+pub const EXIT_FILE: u8 = 5
+pub const EXIT_UNSYNCHRONIZED: u8 = 7
+pub const EXIT_RATE_LIMIT: u8 = 8
+pub const EXIT_BENCH: u8 = 9
+pub const EXIT_NOT_FOUND: u8 = 10
+pub const EXIT_INTERRUPTED: u8 = 130
+
+/// A failure as the user sees it.
+@derive(Eq, Show)
+pub struct Failure { pub code: str, pub message: str, pub retryable: bool, pub exit: u8 }
+
+priv fn failure(code: str, message: str, exit: u8) -> Failure {
+    Failure { code: code.clone(), message: message.clone(), retryable: false, exit }
+}
+
+pub fn Failure.usage(message: str) -> Failure { failure("INVALID_ARGUMENT", message, EXIT_USAGE) }
+
+pub fn Failure.of_net(e: polyblood_net.Error) -> Failure {
+    let (code, text, exit): (str, str, u8) = match e {
+        .NotFound => ("NOT_FOUND", "The service has nothing by that id.", EXIT_NOT_FOUND),
+        .RateLimited => ("RATE_LIMITED", "The service is limiting requests. Try again later.", EXIT_RATE_LIMIT),
+        .Status { code } => ("UPSTREAM_STATUS", "The service answered HTTP $code.", EXIT_NETWORK),
+        .Timeout => ("TIMEOUT", "The request timed out.", EXIT_NETWORK),
+        .Dns { detail } => ("DNS", "The host name did not resolve: $detail", EXIT_NETWORK),
+        .Tls { detail } => ("TLS", "The secure connection failed: $detail", EXIT_NETWORK),
+        .Connect { detail } => ("CONNECT", "The connection failed: $detail", EXIT_NETWORK),
+        .Cancelled => ("CANCELLED", "The request was cancelled.", EXIT_INTERRUPTED),
+        .TooLarge { max } => ("RESPONSE_TOO_LARGE", "The response passed the $max byte limit.", EXIT_PROTOCOL),
+        .Protocol { detail } => ("PROTOCOL", "The service sent something unexpected: $detail", EXIT_PROTOCOL),
+        .InvalidArgument { detail } => ("INVALID_ARGUMENT", detail.clone(), EXIT_USAGE),
+    }
+    Failure { code, message: text, retryable: e.is_retryable(), exit }
+}
+
+pub fn Failure.of_file(e: std.sys.IoError) -> Failure { failure("FILE", "$e", EXIT_FILE) }
+
+@derive(std.Json)
+priv struct ErrorBody { code: str, message: str, retryable: bool }
+
+@derive(std.Json)
+priv struct ErrorDoc { schema: str, kind: str, error: ErrorBody }
+
+/// The error document. In JSON mode it is the only thing on stdout.
+pub fn Failure.to_json(f: Failure) -> str {
+    std.json.encode(ErrorDoc {
+        schema: SCHEMA.clone(), kind: "error",
+        error: ErrorBody { code: f.code.clone(), message: f.message.clone(), retryable: f.retryable },
+    })
+}
+
+@derive(std.Json)
+pub struct LevelView { pub price: str, pub shares: str }
+
+@derive(std.Json)
+pub struct QuoteView {
+    pub schema: str,
+    pub kind: str,
+    /// `clob`, `stream` or `replay`.
+    pub source: str,
+    pub token_id: str,
+    pub best_bid: Option<str>,
+    pub best_ask: Option<str>,
+    pub spread: Option<str>,
+    pub midpoint: Option<str>,
+    pub relative_spread: Option<str>,
+    pub last_trade: Option<str>,
+    pub tick_size: Option<str>,
+    pub synchronized: bool,
+    /// True when the book cannot be trusted as current: not synchronized, or its feed is not live.
+    pub stale: bool,
+    pub crossed: bool,
+    pub seq: Option<u64>,
+    /// Upstream's time of the last change.
+    pub source_time_ms: u64,
+    /// Microseconds since the stream or capture began.
+    @std.Json(omit_empty) pub elapsed_us: Option<u64> = .None,
+    @std.Json(omit_empty) pub record: Option<u64> = .None,
+    @std.Json(omit_empty) pub bids: Option<Vec<LevelView>> = .None,
+    @std.Json(omit_empty) pub asks: Option<Vec<LevelView>> = .None,
+    @std.Json(omit_empty) pub bid_levels: Option<u64> = .None,
+    @std.Json(omit_empty) pub ask_levels: Option<u64> = .None,
+}
+
+priv fn price_text(p: Option<polyblood.Price>) -> Option<str> {
+    match p { .Some(x) => .Some(x.to_text()), .None => .None }
+}
+
+/// `micro` signed millionths as trimmed decimal text.
+priv fn signed_micro(x: i64) -> str {
+    let text = polyblood.format_micro((if x < 0 { -x } else { x }).to_u64())
+    if x < 0 { "-$text" } else { text }
+}
+
+pub fn levels_view(b: polyblood.Book, side: polyblood.Side, depth: u64) -> Vec<LevelView> {
+    let out: Vec<LevelView> = []
+    for l in b.top(side, depth) { out.push(LevelView { price: l.price.to_text(), shares: l.shares.to_text() }) }
+    out
+}
+
+/// A quote for `t`. `connected` says whether its feed is delivering; a REST or replayed book is
+/// as current as it will ever be, so pass true. `depth` adds that many levels per side.
+pub fn quote_view(t: polyblood.TokenBook, kind: str, source: str, connected: bool, depth: Option<u64>) -> QuoteView fails { polyblood.NumError } {
+    let l = t.book.liquidity(.Some(polyblood.Price.ZERO))?
+    let live = t.sync is .Live
+    QuoteView {
+        schema: SCHEMA.clone(), kind: kind.clone(), source: source.clone(), token_id: t.token.clone(),
+        best_bid: match l.best_bid { .Some(x) => .Some(x.price.to_text()), .None => .None },
+        best_ask: match l.best_ask { .Some(x) => .Some(x.price.to_text()), .None => .None },
+        spread: price_text(l.spread), midpoint: price_text(l.midpoint),
+        relative_spread: match l.relative_spread_micro { .Some(x) => .Some(polyblood.format_micro(x)), .None => .None },
+        last_trade: match t.last_trade { .Some(x) => .Some(x.price.to_text()), .None => .None },
+        tick_size: price_text(t.tick),
+        synchronized: live, stale: !(live && connected), crossed: t.book.is_crossed(),
+        seq: t.seq, source_time_ms: t.source_ms,
+        bids: match depth { .Some(d) => .Some(levels_view(t.book, .Bid, d)), .None => .None },
+        asks: match depth { .Some(d) => .Some(levels_view(t.book, .Ask, d)), .None => .None },
+        bid_levels: match depth { .Some(_) => .Some(t.book.count(.Bid)), .None => .None },
+        ask_levels: match depth { .Some(_) => .Some(t.book.count(.Ask)), .None => .None },
+    }
+}
+
+@derive(std.Json)
+pub struct LiquidityView {
+    pub schema: str, pub kind: str, pub source: str, pub token_id: str,
+    pub within: Option<str>,
+    pub best_bid: Option<str>, pub best_ask: Option<str>, pub spread: Option<str>, pub midpoint: Option<str>,
+    pub bid_levels: u64, pub ask_levels: u64,
+    pub bid_shares: str, pub ask_shares: str,
+    pub bid_notional_usd: str, pub ask_notional_usd: str,
+    /// `(bid - ask) / (bid + ask)` in shares, from -1 to 1.
+    pub imbalance: Option<str>,
+    pub source_time_ms: u64,
+}
+
+pub fn liquidity_view(t: polyblood.TokenBook, within: Option<polyblood.Price>) -> LiquidityView fails { polyblood.NumError } {
+    let l = t.book.liquidity(within)?
+    LiquidityView {
+        schema: SCHEMA.clone(), kind: "liquidity", source: "clob", token_id: t.token.clone(), within: price_text(within),
+        best_bid: match l.best_bid { .Some(x) => .Some(x.price.to_text()), .None => .None },
+        best_ask: match l.best_ask { .Some(x) => .Some(x.price.to_text()), .None => .None },
+        spread: price_text(l.spread), midpoint: price_text(l.midpoint),
+        bid_levels: l.bid_levels, ask_levels: l.ask_levels,
+        bid_shares: l.bid_shares.to_text(), ask_shares: l.ask_shares.to_text(),
+        bid_notional_usd: l.bid_notional.to_text(), ask_notional_usd: l.ask_notional.to_text(),
+        imbalance: match l.imbalance_micro { .Some(x) => .Some(signed_micro(x)), .None => .None },
+        source_time_ms: t.source_ms,
+    }
+}
+
+@derive(std.Json)
+pub struct FillView { pub price: str, pub shares: str, pub gross_usd: str }
+
+@derive(std.Json)
+pub struct EstimateView {
+    pub schema: str, pub kind: str, pub source: str, pub token_id: str,
+    pub outcome: Option<str>, pub question: Option<str>,
+    pub side: str,
+    pub requested_shares: Option<str>, pub requested_budget_usd: Option<str>, pub limit_price: Option<str>,
+    pub filled_shares: str, pub unfilled_shares: Option<str>, pub unspent_usd: Option<str>,
+    pub gross_usd: str, pub average_price: Option<str>, pub worst_price: Option<str>, pub price_impact: Option<str>,
+    pub fill_ratio: str, pub complete: bool,
+    /// `excluded`, `estimated`, `unavailable` or `not_applicable`.
+    pub fee_status: str, pub fee_usd: Option<str>,
+    /// Smallest order upstream accepts, when known.
+    pub min_order_shares: Option<str>,
+    pub fills: Vec<FillView>,
+    pub source_time_ms: u64,
+}
+
+pub fn estimate_view(t: polyblood.TokenBook, e: polyblood.Estimate, limit: Option<polyblood.Price>, source: str, market: Option<polyblood.Market>) -> EstimateView {
+    let fills: Vec<FillView> = []
+    for f in e.fills { fills.push(FillView { price: f.price.to_text(), shares: f.shares.to_text(), gross_usd: f.gross.to_text() }) }
+    let outcome: Option<str> = .None
+    let question: Option<str> = .None
+    let minimum: Option<str> = .None
+    if market is .Some(m) {
+        question = .Some(m.question.clone())
+        minimum = m.min_order_size.clone()
+        if m.outcome_of(t.token) is .Some(o) { outcome = .Some(o.label.clone()) }
+    }
+    EstimateView {
+        schema: SCHEMA.clone(), kind: "estimate", source: source.clone(), token_id: t.token.clone(), outcome, question,
+        side: if e.action is .Buy { "buy" } else { "sell" },
+        requested_shares: match e.requested { .Shares(s) => .Some(s.to_text()), .Budget(_) => .None },
+        requested_budget_usd: match e.requested { .Budget(m) => .Some(m.to_text()), .Shares(_) => .None },
+        limit_price: price_text(limit),
+        filled_shares: e.filled.to_text(),
+        unfilled_shares: match e.unfilled { .Some(s) => .Some(s.to_text()), .None => .None },
+        unspent_usd: match e.unspent { .Some(m) => .Some(m.to_text()), .None => .None },
+        gross_usd: e.gross.to_text(), average_price: price_text(e.average), worst_price: price_text(e.worst),
+        price_impact: price_text(e.impact), fill_ratio: polyblood.format_micro(e.fill_ratio_micro), complete: e.complete,
+        fee_status: match e.fee_status { .Excluded => "excluded", .Estimated => "estimated", .Unavailable => "unavailable", .NotApplicable => "not_applicable" },
+        fee_usd: match e.fee_micro { .Some(x) => .Some(polyblood.format_micro(x)), .None => .None },
+        min_order_shares: minimum, fills, source_time_ms: t.source_ms,
+    }
+}
+
+@derive(std.Json)
+pub struct MarketsView { pub schema: str, pub kind: str, pub source: str, pub markets: Vec<polyblood.Market>, pub malformed: u64, pub next_cursor: Option<str> }
+
+@derive(std.Json)
+pub struct EventsView { pub schema: str, pub kind: str, pub source: str, pub events: Vec<polyblood.MarketGroup>, pub malformed: u64, pub next_cursor: Option<str>, pub has_more: Option<bool> }
+
+@derive(std.Json)
+pub struct MarketView { pub schema: str, pub kind: str, pub source: str, pub market: polyblood.Market }
+
+@derive(std.Json)
+pub struct EventView { pub schema: str, pub kind: str, pub source: str, pub event: polyblood.MarketGroup }
+
+@derive(std.Json)
+pub struct HistoryView { pub schema: str, pub kind: str, pub source: str, pub token_id: str, pub points: Vec<polyblood_net.PricePoint>, pub next_cursor: Option<str> }
+
+@derive(std.Json)
+pub struct TradesView { pub schema: str, pub kind: str, pub source: str, pub condition_id: str, pub trades: Vec<polyblood_net.TradeRow>, pub next_cursor: Option<str> }
+
+/// Text from upstream made safe to print: control characters, including escape, become spaces.
+pub fn printable(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for b in std.bytes.of_str(s) { out.push_byte(if b < 32 || b == 127 { ' ' } else { b }) }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `s` padded with spaces on the left to `width` bytes.
+pub fn right(s: str, width: u64) -> str {
+    let out = ""
+    let n = s.len()
+    while n < width { out.push(" "); n += 1 }
+    out.push(s)
+    out
+}
+
+/// `s` padded with spaces on the right to `width` bytes.
+pub fn left(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+priv fn or_dash(s: Option<str>) -> str { match s { .Some(x) => x.clone(), .None => "-" } }
+
+pub fn quote_text(q: QuoteView) -> str {
+    "bid ${or_dash(q.best_bid)}  ask ${or_dash(q.best_ask)}  spread ${or_dash(q.spread)}  mid ${or_dash(q.midpoint)}  last ${or_dash(q.last_trade)}${if q.crossed { "  CROSSED" } else { "" }}${if q.stale { "  STALE" } else { "" }}\n"
+}
+
+/// The two ladders, asks above bids, best prices meeting in the middle.
+pub fn book_text(q: QuoteView) -> str {
+    let out = "token ${q.token_id}\n"
+    out.push(quote_text(q))
+    out.push("\n        price            shares\n")
+    if q.asks is .Some(asks) {
+        let i = asks.len()
+        if i == 0 { out.push("  ask   (none)\n") }
+        while i > 0 {
+            i -= 1
+            out.push("  ask ${right(asks[i].price, 8)} ${right(asks[i].shares, 18)}\n")
+        }
+    }
+    out.push("  ---\n")
+    if q.bids is .Some(bids) {
+        if bids.len() == 0 { out.push("  bid   (none)\n") }
+        for b in bids { out.push("  bid ${right(b.price, 8)} ${right(b.shares, 18)}\n") }
+    }
+    if q.bid_levels is .Some(b) { if q.ask_levels is .Some(a) { out.push("\n$b bid and $a ask levels in total\n") } }
+    out
+}
+
+pub fn liquidity_text(l: LiquidityView) -> str {
+    let scope = match l.within { .Some(w) => "within $w of the best price", .None => "whole book" }
+    "liquidity ($scope)\n  bids  ${right(l.bid_shares, 18)} shares  $$${l.bid_notional_usd}  (${l.bid_levels} levels in book)\n  asks  ${right(l.ask_shares, 18)} shares  $$${l.ask_notional_usd}  (${l.ask_levels} levels in book)\n  spread ${or_dash(l.spread)}  mid ${or_dash(l.midpoint)}  imbalance ${or_dash(l.imbalance)}\n"
+}
+
+pub fn estimate_text(e: EstimateView) -> str {
+    let out = ""
+    if e.question is .Some(q) { out.push("${printable(q)}\n") }
+    let what = match e.requested_shares { .Some(s) => "$s shares", .None => "$$${or_dash(e.requested_budget_usd)}" }
+    out.push("${e.side} $what${match e.outcome { .Some(o) => " of ${printable(o)}", .None => "" }}\n")
+    out.push("  filled    ${e.filled_shares} shares${if e.complete { "" } else { "  (PARTIAL: visible liquidity ran out)" }}\n")
+    if e.unfilled_shares is .Some(u) { if !e.complete { out.push("  unfilled  $u shares\n") } }
+    out.push("  ${if e.side == "buy" { "cost    " } else { "proceeds" }}  $$${e.gross_usd} before fees\n")
+    out.push("  average   ${or_dash(e.average_price)}   worst ${or_dash(e.worst_price)}   impact ${or_dash(e.price_impact)}\n")
+    out.push("  taker fee ${match e.fee_usd { .Some(f) => "$$$f (${e.fee_status})", .None => e.fee_status.clone() }}\n")
+    out.push("An estimate from visible orders at one moment. It is not a trade or a promise.\n")
+    out
+}
+
+priv fn state_of(active: Option<bool>, closed: Option<bool>) -> str {
+    if closed == .Some(true) { "closed" } else if active == .Some(true) { "active" } else { "inactive" }
+}
+
+pub fn market_text(m: polyblood.Market, indent: str) -> str {
+    let out = "$indent${printable(m.question)}\n$indent  ${state_of(m.active, m.closed)}  id ${m.id}  ${printable(m.slug)}\n"
+    out.push("$indent  liquidity ${or_dash(m.liquidity)}  24h volume ${or_dash(m.volume_24h)}  ends ${or_dash(m.end_date)}\n")
+    for o in m.outcomes { out.push("$indent    ${left(printable(o.label), 12)} ${or_dash(o.token_id)}\n") }
+    out
+}
+
+pub fn event_text(e: polyblood.MarketGroup, most: u64) -> str {
+    let out = "${printable(e.title)}\n  ${state_of(e.active, e.closed)}  event ${e.id}  ${printable(e.slug)}\n"
+    let n = std.num.min(most, e.markets.len())
+    for i in 0..n { out.push(market_text(e.markets[i], "  ")) }
+    if n < e.markets.len() { out.push("  ... ${e.markets.len() - n} more markets: polyblood events show ${e.id}\n") }
+    if e.malformed_markets > 0 { out.push("  ${e.malformed_markets} markets could not be read\n") }
+    out
+}

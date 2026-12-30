@@ -112,6 +112,7 @@ priv fn step(mut r: Replay, line: CaptureLine) -> ReplayStep fails { ReplayFault
         }
         "drop" => {
             let _ = same_generation(r, line)?
+            r.session.disconnect()
             .Dropped
         }
         "end" => {

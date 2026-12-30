@@ -1,0 +1,97 @@
+/// What this build does and what it prints, for tools that must not guess.
+namespace polyblood_cli
+
+@derive(std.Json)
+pub struct Capability {
+    pub id: str,
+    pub command: str,
+    pub service: str,
+    pub transport: str,
+    /// `public` data needs no account; `local` work needs no network.
+    pub access: str,
+    pub auth: bool = false,
+    pub mutates: bool = false,
+    pub status: str = "implemented",
+}
+
+@derive(std.Json)
+pub struct CapabilitiesView {
+    pub schema: str, pub kind: str, pub name: str, pub version: str, pub language: str,
+    pub read_only: bool, pub capabilities: Vec<Capability>, pub not_supported: Vec<str>,
+}
+
+priv fn cap(id: str, command: str, service: str, transport: str) -> Capability {
+    Capability {
+        id: id.clone(), command: command.clone(), service: service.clone(), transport: transport.clone(),
+        access: if transport == "none" { "local" } else { "public" },
+    }
+}
+
+pub fn capabilities() -> CapabilitiesView {
+    CapabilitiesView {
+        schema: SCHEMA.clone(), kind: "capabilities", name: "polyblood", version: polyblood_net.VERSION.clone(), language: "blood",
+        read_only: true,
+        capabilities: [
+            cap("market.search", "search", "gamma", "https"),
+            cap("market.list", "markets list", "gamma", "https"),
+            cap("market.show", "markets show", "gamma", "https"),
+            cap("event.list", "events list", "gamma", "https"),
+            cap("event.show", "events show", "gamma", "https"),
+            cap("market.resolve", "resolve", "gamma", "https"),
+            cap("book.snapshot", "book", "clob", "https"),
+            cap("book.quote", "quote", "clob", "https"),
+            cap("book.spread", "spread", "clob", "https"),
+            cap("book.liquidity", "liquidity", "clob", "https"),
+            cap("estimate.buy", "estimate buy", "clob", "https"),
+            cap("estimate.sell", "estimate sell", "clob", "https"),
+            cap("price.history", "history", "data-api", "https"),
+            cap("trade.list", "trades", "data-api", "https"),
+            cap("stream.watch", "watch", "clob-market-channel", "wss"),
+            cap("stream.record", "record", "clob-market-channel", "wss"),
+            cap("replay.run", "replay", "local", "none"),
+            cap("bench.run", "bench", "local", "none"),
+            cap("system.doctor", "doctor", "local", "none"),
+            cap("schema.show", "schema show", "local", "none"),
+        ],
+        not_supported: ["wallets", "signing", "authentication", "order placement", "order cancellation", "private streams"],
+    }
+}
+
+/// `(name, what it is, required fields)` for every document this build prints.
+pub fn schemas() -> Vec<(str, str, Vec<str>)> {
+    let quote: Vec<str> = ["source", "token_id", "best_bid", "best_ask", "spread", "midpoint", "synchronized", "stale", "crossed", "seq", "source_time_ms"]
+    let ladder = quote.clone()
+    for f in ["bids", "asks", "bid_levels", "ask_levels"] { ladder.push(f.clone()) }
+    [
+        ("error", "Any failure, in place of the expected document", ["error"]),
+        ("events", "search and events list", ["source", "events", "malformed", "next_cursor", "has_more"]),
+        ("event", "events show, and resolve when the slug is an event", ["source", "event"]),
+        ("markets", "markets list", ["source", "markets", "malformed", "next_cursor"]),
+        ("market", "markets show and resolve", ["source", "market"]),
+        ("book", "book, and each watch line", ladder),
+        ("quote", "quote", quote.clone()),
+        ("spread", "spread", quote),
+        ("liquidity", "liquidity", ["source", "token_id", "within", "bid_shares", "ask_shares", "bid_notional_usd", "ask_notional_usd", "imbalance"]),
+        ("estimate", "estimate buy, estimate sell and replay --buy or --sell", ["source", "token_id", "side", "filled_shares", "gross_usd", "average_price", "complete", "fee_status", "fee_usd", "fills"]),
+        ("history", "history", ["source", "token_id", "points", "next_cursor"]),
+        ("trades", "trades", ["source", "condition_id", "trades", "next_cursor"]),
+        ("status", "Connection changes in watch --json", ["state", "generation", "detail"]),
+        ("recording", "record --json", ["file", "records", "frames", "bytes", "elapsed_ms", "drops", "resyncs"]),
+        ("replay", "replay --json", ["file", "records", "elapsed_us", "complete", "verified", "books"]),
+        ("bench", "bench --json", ["build", "cpu", "results"]),
+        ("doctor", "doctor --json", ["ok", "checks"]),
+        ("version", "version --json", ["version"]),
+        ("capabilities", "capabilities --json", ["name", "version", "read_only", "capabilities", "not_supported"]),
+    ]
+}
+
+/// A JSON Schema for the envelope of one document kind: the fields a reader may rely on.
+pub fn json_schema(name: str) -> Option<str> {
+    for (kind, about, fields) in schemas() {
+        if kind != name { continue }
+        let required = "\"schema\",\"kind\""
+        for f in fields { required.push(",\"$f\"") }
+        return .Some("{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$$id\":\"polyblood.v1/$kind\",\"title\":\"$kind\",\"description\":\"$about\",\"type\":\"object\",\"properties\":{\"schema\":{\"const\":\"polyblood.v1\"},\"kind\":{\"const\":\"$kind\"}},\"required\":[$required],\"additionalProperties\":true}")
+    }
+    .None
+}

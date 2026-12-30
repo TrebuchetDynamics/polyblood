@@ -1,0 +1,133 @@
+/// `replay`: a capture back through the same session code, offline.
+namespace polyblood_cli
+
+@derive(std.Json)
+pub struct ReplayView {
+    pub schema: str, pub kind: str, pub file: str, pub recorded_at: str,
+    pub records: u64, pub elapsed_us: u64,
+    /// The capture was read to its `end` line.
+    pub complete: bool,
+    /// Every rebuilt book matched the one sealed while recording. Only a complete replay can say so.
+    pub verified: bool,
+    pub frames: u64, pub changes: u64,
+    /// Best prices upstream reported beside its changes, and how many equalled the rebuilt book's.
+    pub upstream_checks: u64, pub upstream_matches: u64,
+    pub books: Vec<QuoteView>,
+}
+
+priv const MAX_LINE: u64 = 16_777_216
+
+priv fn read_failure(e: polyblood.ReplayError) -> Failure {
+    let why = match e.fault {
+        .NotACapture => "this is not a Polyblood capture",
+        .UnsupportedSchema { schema } => "this capture uses $schema, which this version cannot read",
+        .Incomplete => "the capture was cut short; --allow-partial accepts it",
+        .SealMismatch { token, .. } => "the rebuilt book of token $token differs from the recorded one",
+        other => "$other",
+    }
+    Failure { code: "CAPTURE", message: "Record ${e.record}: $why", retryable: false, exit: EXIT_PROTOCOL }
+}
+
+pub fn replay(a: ReplayArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failure } {
+    let amount: Option<(polyblood.Action, polyblood.Shares)> = match a.buy {
+        .Some(x) => .Some((.Buy, num(try polyblood.Shares.parse(x))?)),
+        .None => match a.sell { .Some(x) => .Some((.Sell, num(try polyblood.Shares.parse(x))?)), .None => .None },
+    }
+    let fd = open_file(a.file, .Read)?
+    let lines = std.io.FdLineReader.new(move fd, a.file, std.io.Options { max_line_bytes: MAX_LINE, buffer_bytes: 262_144 })
+    let played = try play(mut lines, a)
+    std.io.FdLineReader.close_quiet(move lines)
+    let r = played?
+    let whole = r.finished
+    if amount is .Some((action, shares)) {
+        let index: u64 = match a.token {
+            .Some(t) => r.session.find(t) ?? { fail Failure.usage("The capture does not hold token $t.") },
+            .None => 0,
+        }
+        let t = r.session.tokens[index]
+        if !(t.sync is .Live) { fail Failure { code: "UNSYNCHRONIZED", message: "That book was not synchronized at this point of the capture.", retryable: false, exit: EXIT_UNSYNCHRONIZED } }
+        let e = t.book.estimate(polyblood.Order { action, amount: .Shares(shares), limit: .None, fees: .Unknown }) catch { e => fail estimate_failure(e) }
+        emit(a.json, estimate_view(t, e, .None, "replay", .None), estimate_text)?
+        return EXIT_OK
+    }
+    let changes: u64 = 0
+    let checks: u64 = 0
+    let matches: u64 = 0
+    let books: Vec<QuoteView> = []
+    for t in r.session.tokens {
+        changes += t.stats.changes
+        checks += t.stats.top_checks
+        matches += t.stats.top_matches
+        books.push(num(try quote_view(t, "book", "replay", true, .Some(a.depth)))?)
+    }
+    let doc = ReplayView {
+        schema: SCHEMA.clone(), kind: "replay", file: a.file.clone(), recorded_at: r.started_at.clone(),
+        records: r.record, elapsed_us: r.elapsed_us, complete: whole, verified: whole,
+        frames: r.session.stats.frames, changes, upstream_checks: checks, upstream_matches: matches, books,
+    }
+    if a.verify && !a.json {
+        file(try std.sys.Stdio.write_out("ok: ${doc.records} records, ${doc.frames} frames, ${doc.changes} changes; every book matches its seal\n"))?
+    } else {
+        emit(a.json, doc, replay_text)?
+    }
+    EXIT_OK
+}
+
+priv fn replay_text(d: ReplayView) -> str {
+    let out = "replayed ${d.records} records (${d.elapsed_us / 1000} ms of market time, ${d.changes} changes)\n"
+    out.push(if d.verified { "every book matches its seal\n\n" } else { "stopped before the end of the capture, so nothing was verified\n\n" })
+    for b in d.books { out.push("${book_text(b)}\n") }
+    out
+}
+
+priv fn play(mut lines: std.io.FdLineReader, a: ReplayArgs) -> polyblood.Replay needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failure } {
+    let r = polyblood.Replay.new()
+    let start = std.sys.Clock.now()
+    let stopped = false
+    loop {
+        if a.at is .Some(n) { if r.record >= n { stopped = true; break } }
+        let raw = lines.next_line_bytes() catch {
+            std.sys.IoError { kind, path } => fail Failure.of_file(std.sys.IoError { kind, path: path.clone() }),
+            std.io.TooLong { .. } => fail Failure { code: "CAPTURE", message: "Record ${r.record + 1} is longer than $MAX_LINE bytes.", retryable: false, exit: EXIT_PROTOCOL },
+        }
+        let .Some(line) = raw else { break }
+        if a.until_ms is .Some(_) || a.speed is .Some(_) {
+            match try polyblood.CaptureLine.parse(line) {
+                .Err(_) => (),
+                .Ok(next) => if next.elapsed_us is .Some(at) {
+                    if a.until_ms is .Some(ms) { if at > ms * 1000 { stopped = true; break } }
+                    if a.speed is .Some(speed) {
+                        if speed == 0 { fail Failure.usage("--speed must be at least 1.") }
+                        let due = start + at * 1000 / speed
+                        let now = std.sys.Clock.now()
+                        if now < due { std.sys.Clock.sleep(std.time.nanos(due - now)) }
+                    }
+                },
+            }
+        }
+        let step = r.feed(line) catch {
+            e => {
+                // The last line of a file cut mid-write does not parse; that is a short capture, not a bad one.
+                if a.allow_partial && e.fault is .BadLine {
+                    let rest: Option<Option<Vec<u8>>> = try lines.next_line_bytes()
+                    if rest is .Some(.None) { stopped = true; break }
+                }
+                fail read_failure(e)
+            }
+        }
+        if a.events { if step is .Frame { applied, .. } { if applied.changed { print_changes(r, a.depth)? } } }
+    }
+    if !stopped && !a.allow_partial { r.finish() catch { e => fail read_failure(e) } }
+    if r.record == 0 && r.session.tokens.len() == 0 { fail read_failure(polyblood.ReplayError { record: 0, fault: .NotACapture }) }
+    r
+}
+
+priv fn print_changes(r: polyblood.Replay, depth: u64) needs { std.sys.Stdio } fails { Failure } {
+    for t in r.session.tokens {
+        if t.updated_us != r.elapsed_us { continue }
+        let v = num(try quote_view(t, "book", "replay", true, .Some(depth)))?
+        v.elapsed_us = .Some(r.elapsed_us)
+        v.record = .Some(r.record)
+        file(try std.sys.Stdio.write_out("${std.json.encode(v)}\n"))?
+    }
+}

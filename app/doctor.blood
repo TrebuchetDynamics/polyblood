@@ -1,0 +1,87 @@
+/// `doctor`: what works on this machine, and what to do about what does not.
+namespace polyblood_cli
+
+@derive(std.Json)
+pub struct Check { pub name: str, pub ok: bool, pub detail: str }
+
+@derive(std.Json)
+pub struct DoctorView { pub schema: str, pub kind: str, pub version: str, pub ok: bool, pub checks: Vec<Check> }
+
+priv fn check(name: str, ok: bool, detail: str) -> Check { Check { name: name.clone(), ok, detail: detail.clone() } }
+
+/// `answered` counts as reachable: the point is the path to the service, not the request.
+priv fn reach<T>(name: str, r: Result<T, polyblood_net.Error>, started_ns: u64) -> Check needs { std.sys.Clock } {
+    let ms = (std.sys.Clock.now() - started_ns) / 1_000_000
+    match r {
+        .Ok(_) => check(name, true, "answered in $ms ms"),
+        .Err(e) => check(name, false, Failure.of_net(e).message),
+    }
+}
+
+pub fn doctor(a: DoctorArgs) -> u8 needs { std.sys.Host, http.Client, http.HostLookup, tls.Tls } fails { Failure } {
+    let checks: Vec<Check> = [check("version", true, "polyblood ${polyblood_net.VERSION}")]
+    checks.push(match try std.sys.TlsRoots.system_roots() {
+        .Ok(_) => check("tls-roots", true, "system certificates found"),
+        .Err(e) => check("tls-roots", false, "no system certificates: $e. Install your system's ca-certificates package."),
+    })
+    let e = endpoints()
+    checks.push(check("endpoints", true, if e == (polyblood_net.Endpoints {}) { "public defaults" } else { "overridden by POLYBLOOD_*_URL" }))
+    checks.push(check("terminal", true, if std.sys.Stdio.is_tty(1) { "live screen available" } else { "not a terminal; watch prints lines" }))
+    if a.network {
+        let c = polyblood_net.Config { endpoints: e }
+        let t0 = std.sys.Clock.now()
+        let page = try polyblood_net.markets(c, polyblood_net.ListOptions { limit: 5, closed: .Some(false), order: .Some("volume24hr") })
+        checks.push(reach("gamma", page, t0))
+        let token: Option<str> = match page {
+            .Ok(p) => first_token(p.markets),
+            .Err(_) => .None,
+        }
+        match token {
+            .None => checks.push(check("clob", false, "not tried: no open market was found to ask about")),
+            .Some(t) => {
+                let t1 = std.sys.Clock.now()
+                checks.push(reach("clob", try polyblood_net.book(c, t), t1))
+                let t2 = std.sys.Clock.now()
+                checks.push(reach("data-api", try polyblood_net.history(c, t, "1h", .None, 1), t2))
+                checks.push(stream_check(c, t))
+            }
+        }
+    }
+    let ok = true
+    for x in checks { if !x.ok { ok = false } }
+    let doc = DoctorView { schema: SCHEMA.clone(), kind: "doctor", version: polyblood_net.VERSION.clone(), ok, checks }
+    emit(a.json, doc, doctor_text)?
+    if ok { EXIT_OK } else { EXIT_NETWORK }
+}
+
+priv fn first_token(markets: Vec<polyblood.Market>) -> Option<str> {
+    for m in markets {
+        if m.order_book != .Some(true) { continue }
+        for o in m.outcomes { if o.token_id is .Some(t) { return .Some(t.clone()) } }
+    }
+    .None
+}
+
+priv fn doctor_text(d: DoctorView) -> str {
+    let out = ""
+    for x in d.checks { out.push("${if x.ok { "ok  " } else { "FAIL" }}  ${left(x.name, 10)}  ${x.detail}\n") }
+    out
+}
+
+/// Connects, subscribes and waits for one synchronized book.
+priv fn stream_check(c: polyblood_net.Config, token: str) -> Check needs { std.sys.Host, http.HostLookup, tls.Tls } {
+    match move try polyblood_net.Feed.new(c, [token.clone()], polyblood_net.FeedOptions { link: polyblood.LinkConfig { max_attempts: 1 } }) {
+        .Err(e) => check("stream", false, Failure.of_net(e).message),
+        .Ok(f) => {
+            let why = "no book arrived within 10 seconds"
+            while f.now_us() < 10_000_000 && !f.session.is_live() {
+                let n = f.next(10_000_000)
+                if n is .Dropped { detail, .. } { why = detail.clone(); break }
+            }
+            let ms = f.now_us() / 1000
+            let live = f.session.is_live()
+            let _ = polyblood_net.Feed.close(move f)
+            check("stream", live, if live { "synchronized in $ms ms" } else { why })
+        }
+    }
+}

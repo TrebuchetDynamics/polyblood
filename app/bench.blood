@@ -1,0 +1,253 @@
+/// `bench`: this build measured on this machine, with every result checked for correctness.
+namespace polyblood_cli
+
+@derive(std.Json)
+pub struct BenchRow {
+    pub group: str, pub name: str,
+    /// What one operation is.
+    pub unit: str,
+    pub operations: u64,
+    /// Typical cost: the median over passes, per operation.
+    pub median_ns: u64,
+    pub best_ns: u64,
+    pub worst_pass_ns: u64,
+    pub per_second: u64,
+    /// Single-operation latency, where one operation is long enough to time alone.
+    @std.Json(omit_empty) pub p50_ns: Option<u64> = .None,
+    @std.Json(omit_empty) pub p99_ns: Option<u64> = .None,
+    @std.Json(omit_empty) pub p999_ns: Option<u64> = .None,
+    @std.Json(omit_empty) pub bytes_per_second: Option<u64> = .None,
+    /// Digest of the final book, equal in every correct implementation.
+    @std.Json(omit_empty) pub digest: Option<str> = .None,
+}
+
+@derive(std.Json)
+pub struct BenchView { pub schema: str, pub kind: str, pub version: str, pub quick: bool, pub cpu: str, pub results: Vec<BenchRow> }
+
+priv fn groups() -> Vec<str> { ["orderbook", "decode", "estimate", "pipeline", "replay"] }
+
+priv fn wrong(what: str) -> Failure { Failure { code: "BENCH", message: "The $what benchmark produced a wrong result.", retryable: false, exit: EXIT_BENCH } }
+
+pub fn bench(a: BenchArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let only = a.group ?? ""
+    if a.export is .Some(path) { return export(path, a.quick)? }
+    if !only.is_empty() {
+        let known = false
+        for g in groups() { if g == only { known = true } }
+        if !known { fail Failure.usage("No benchmark group is named $only. Groups: ${std.text.join(groups(), ", ")}.") }
+    }
+    if a.file is .Some(_) { if only != "replay" { fail Failure.usage("Only the replay group reads a file.") } }
+    let shape = shape_of(a.quick)
+    let passes: u64 = if a.quick { 3 } else { 25 }
+    let rows: Vec<BenchRow> = []
+    if only.is_empty() || only == "orderbook" { rows.push(orderbook(shape, passes)?) }
+    if only.is_empty() || only == "decode" { rows.push(decode(shape, passes)?) }
+    if only.is_empty() || only == "estimate" { rows.push(estimates(shape, passes)?) }
+    if only.is_empty() || only == "pipeline" { rows.push(pipeline(shape, passes)?) }
+    if only.is_empty() || only == "replay" { rows.push(replays(shape, passes, a.file)?) }
+    let doc = BenchView { schema: SCHEMA.clone(), kind: "bench", version: polyblood_net.VERSION.clone(), quick: a.quick, cpu: cpu_name(), results: rows }
+    emit(a.json, doc, bench_text)?
+    EXIT_OK
+}
+
+priv fn shape_of(quick: bool) -> polyblood.SyntheticShape { polyblood.SyntheticShape { messages: if quick { 500 } else { 20_000 } } }
+
+priv fn export(path: str, quick: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { Failure } {
+    let lines = polyblood.synthetic_capture(shape_of(quick), polyblood_net.VERSION) catch { _ => fail wrong("export") }
+    let fd = open_file(path, .CreateNew)?
+    let wrote = try std.sys.Fs.write_all(fd, std.text.join(lines, ""))
+    let closed = try std.sys.Fs.close(move fd)
+    file(wrote)?
+    file(closed)?
+    std.sys.Stdio.eprintln("wrote ${lines.len()} lines of synthetic traffic to $path")
+    EXIT_OK
+}
+
+priv fn cpu_name() -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text("/proc/cpuinfo") catch { _ => return "unknown" }
+    for line in std.text.split(text, "\n") {
+        if line.starts_with("model name") {
+            let at = std.text.find(line, ": ") catch { _ => return "unknown" }
+            return line[at + 2..line.len()].clone()
+        }
+    }
+    "unknown"
+}
+
+/// Turns whole-pass times into one row.
+priv fn summarize(group: str, name: str, unit: str, operations: u64, move passes: Vec<u64>) -> BenchRow {
+    passes.sort()
+    let median = passes[passes.len() / 2]
+    BenchRow {
+        group: group.clone(), name: name.clone(), unit: unit.clone(), operations,
+        median_ns: per_op(median, operations), best_ns: per_op(passes[0], operations), worst_pass_ns: per_op(passes[passes.len() - 1], operations),
+        per_second: if median == 0 { 0 } else { polyblood.mul_div_half_up(operations, 1_000_000_000, median) catch { _ => 0 } },
+    }
+}
+
+priv fn per_op(total: u64, n: u64) -> u64 { (total + n / 2) / n }
+
+/// Bytes a second, from operations a second over the same data.
+priv fn rate(bytes: u64, per_second: u64, n: u64) -> u64 { polyblood.mul_div_half_up(bytes, per_second, n) catch { _ => 0 } }
+
+priv fn quantile(sorted: Vec<u64>, per_mille: u64) -> u64 { sorted[std.num.min(sorted.len() * per_mille / 1000, sorted.len() - 1)] }
+
+/// Decoded changes of the synthetic stream, as the book receives them.
+priv struct Op { side: polyblood.Side, price: polyblood.Price, shares: polyblood.Shares }
+
+priv fn opening(frames: Vec<str>) -> polyblood.Session fails { Failure } {
+    let s = polyblood.Session.new([polyblood.SYNTHETIC_TOKEN.clone()])
+    s.open(1)
+    let _ = s.apply(frames[0], 1, 0) catch { _ => fail wrong("setup") }
+    s
+}
+
+/// The digest every workload must end on: the plain session result.
+priv fn expected(frames: Vec<str>) -> u64 fails { Failure } {
+    let s = opening(frames)?
+    for i in 1..frames.len() { let _ = s.apply(frames[i], 1, i) catch { _ => fail wrong("setup") } }
+    s.tokens[0].book.digest()
+}
+
+priv fn orderbook(shape: polyblood.SyntheticShape, passes: u64) -> BenchRow fails { Failure } {
+    let frames = polyblood.synthetic_frames(shape)
+    let ops: Vec<Op> = []
+    let f = polyblood.Frame.empty()
+    for i in 1..frames.len() {
+        f.decode(frames[i]) catch { _ => fail wrong("orderbook") }
+        for c in f.changes { ops.push(Op { side: c.side, price: c.level.price, shares: c.level.shares }) }
+    }
+    let want = expected(frames)?
+    let start = opening(frames)?.tokens[0].book.clone()
+    let times: Vec<u64> = []
+    for _ in 0..passes {
+        let b = start.clone()
+        let t0 = std.perf.now_ns()
+        for o in ops { b.set(o.side, o.price, o.shares) catch { _ => fail wrong("orderbook") } }
+        times.push(std.perf.now_ns() - t0)
+        if b.digest() != want { fail wrong("orderbook") }
+    }
+    let row = summarize("orderbook", "set level", "change", ops.len(), move times)
+    // One at a time, including about twenty nanoseconds of clock.
+    let single: Vec<u64> = []
+    let b = start.clone()
+    for o in ops {
+        let t0 = std.perf.now_ns()
+        b.set(o.side, o.price, o.shares) catch { _ => fail wrong("orderbook") }
+        single.push(std.perf.now_ns() - t0)
+    }
+    with_latency(mut row, move single)
+    row.digest = .Some(polyblood.hex16(want))
+    row
+}
+
+priv fn with_latency(mut row: BenchRow, move single: Vec<u64>) {
+    single.sort()
+    row.p50_ns = .Some(quantile(single, 500))
+    row.p99_ns = .Some(quantile(single, 990))
+    row.p999_ns = .Some(quantile(single, 999))
+}
+
+priv fn total_bytes(frames: Vec<str>) -> u64 {
+    let n: u64 = 0
+    for f in frames { n += f.len() }
+    n
+}
+
+priv fn decode(shape: polyblood.SyntheticShape, passes: u64) -> BenchRow fails { Failure } {
+    let frames = polyblood.synthetic_frames(shape)
+    let bytes = total_bytes(frames)
+    let times: Vec<u64> = []
+    let f = polyblood.Frame.empty()
+    for _ in 0..passes {
+        let seen: u64 = 0
+        let t0 = std.perf.now_ns()
+        for raw in frames { f.decode(raw) catch { _ => fail wrong("decode") }; seen += f.changes.len() }
+        times.push(std.perf.now_ns() - t0)
+        if seen != shape.messages * shape.changes_per_message { fail wrong("decode") }
+    }
+    let row = summarize("decode", "stream frame", "frame", frames.len(), move times)
+    row.bytes_per_second = .Some(rate(bytes, row.per_second, frames.len()))
+    row
+}
+
+priv fn estimates(shape: polyblood.SyntheticShape, passes: u64) -> BenchRow fails { Failure } {
+    let frames = polyblood.synthetic_frames(polyblood.SyntheticShape { seed: shape.seed, levels: 400, messages: 0 })
+    let book = opening(frames)?.tokens[0].book.clone()
+    let order = polyblood.Order { action: .Buy, amount: .Shares(num(try polyblood.Shares.parse("100000"))?), limit: .None, fees: .Schedule(polyblood.FeeSchedule { rate_micro: 50_000 }) }
+    let first = book.estimate(order) catch { _ => fail wrong("estimate") }
+    if !first.complete || first.fills.len() < 10 { fail wrong("estimate") }
+    let n: u64 = 200
+    let times: Vec<u64> = []
+    for _ in 0..passes {
+        let filled: u64 = 0
+        let t0 = std.perf.now_ns()
+        for _ in 0..n { filled += (book.estimate(order) catch { _ => fail wrong("estimate") }).filled.micro() }
+        times.push(std.perf.now_ns() - t0)
+        if filled != n * first.filled.micro() { fail wrong("estimate") }
+    }
+    summarize("estimate", "buy across ${first.fills.len()} levels with fees", "estimate", n, move times)
+}
+
+priv fn pipeline(shape: polyblood.SyntheticShape, passes: u64) -> BenchRow fails { Failure } {
+    let frames = polyblood.synthetic_frames(shape)
+    let want = expected(frames)?
+    let times: Vec<u64> = []
+    for _ in 0..passes {
+        let s = opening(frames)?
+        let t0 = std.perf.now_ns()
+        for i in 1..frames.len() { let _ = s.apply(frames[i], 1, i) catch { _ => fail wrong("pipeline") } }
+        times.push(std.perf.now_ns() - t0)
+        if s.tokens[0].book.digest() != want { fail wrong("pipeline") }
+    }
+    let changes = shape.messages * shape.changes_per_message
+    let row = summarize("pipeline", "raw frame to updated book", "change", changes, move times)
+    let single: Vec<u64> = []
+    let s = opening(frames)?
+    for i in 1..frames.len() {
+        let t0 = std.perf.now_ns()
+        let _ = s.apply(frames[i], 1, i) catch { _ => fail wrong("pipeline") }
+        single.push(std.perf.now_ns() - t0)
+    }
+    with_latency(mut row, move single)
+    row.digest = .Some(polyblood.hex16(want))
+    row
+}
+
+priv fn replays(shape: polyblood.SyntheticShape, passes: u64, path: Option<str>) -> BenchRow needs { std.sys.Fs } fails { Failure } {
+    let lines: Vec<str> = match path {
+        .None => polyblood.synthetic_capture(shape, polyblood_net.VERSION) catch { _ => fail wrong("replay") },
+        .Some(p) => std.text.lines(std.sys.Fs.read_text(p) catch {
+            std.sys.IoError { kind, path: at } => fail Failure.of_file(std.sys.IoError { kind, path: at.clone() }),
+            std.Malformed { .. } => fail Failure { code: "CAPTURE", message: "$p is not text.", retryable: false, exit: EXIT_PROTOCOL },
+        }),
+    }
+    let times: Vec<u64> = []
+    let bytes = total_bytes(lines)
+    let digest: u64 = 0
+    for _ in 0..passes {
+        let r = polyblood.Replay.new()
+        let t0 = std.perf.now_ns()
+        for l in lines { let _ = r.feed(l) catch { e => fail read_failure(e) } }
+        times.push(std.perf.now_ns() - t0)
+        // `finish` checks that every seal matched.
+        r.finish() catch { e => fail read_failure(e) }
+        digest = r.session.tokens[0].book.digest()
+    }
+    let row = summarize("replay", if path is .Some(_) { "capture file" } else { "synthetic capture" }, "record", lines.len(), move times)
+    row.bytes_per_second = .Some(rate(bytes, row.per_second, lines.len()))
+    row.digest = .Some(polyblood.hex16(digest))
+    row
+}
+
+priv fn bench_text(v: BenchView) -> str {
+    let out = "polyblood ${v.version} on ${v.cpu}${if v.quick { " (quick: too small to quote)" } else { "" }}\n"
+    out.push("${left("group", 11)}${right("ns/op", 9)}${right("ops/s", 13)}${right("p50", 8)}${right("p99", 8)}${right("p99.9", 8)}  what\n")
+    for r in v.results {
+        out.push("${left(r.group, 11)}${right("${r.median_ns}", 9)}${right("${r.per_second}", 13)}${right(ns_text(r.p50_ns), 8)}${right(ns_text(r.p99_ns), 8)}${right(ns_text(r.p999_ns), 8)}  ${r.name}, per ${r.unit}\n")
+    }
+    out.push("Every pass ended on the expected result. No network was used.\n")
+    out
+}
+
+priv fn ns_text(x: Option<u64>) -> str { match x { .Some(n) => "$n", .None => "-" } }

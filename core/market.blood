@@ -1,0 +1,254 @@
+/// Market metadata decoded from Gamma JSON. Decimal figures that no calculation here depends on
+/// (volume, liquidity) stay as upstream's own text, so nothing is rounded on the way through.
+namespace polyblood
+
+@derive(Eq, Show, std.Json)
+pub struct Outcome {
+    /// Upstream's position. It carries no meaning: index 0 is not always "Yes".
+    pub index: u64,
+    pub label: str,
+    /// Absent for markets that never had an order book.
+    pub token_id: Option<str>,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct Market {
+    pub id: str,
+    pub question: str,
+    pub slug: str,
+    pub condition_id: Option<str>,
+    pub outcomes: Vec<Outcome>,
+    pub active: Option<bool>,
+    pub closed: Option<bool>,
+    pub accepting_orders: Option<bool>,
+    pub order_book: Option<bool>,
+    pub negative_risk: Option<bool>,
+    pub resolution_status: Option<str>,
+    pub end_date: Option<str>,
+    pub tick_size: Option<str>,
+    pub min_order_size: Option<str>,
+    pub liquidity: Option<str>,
+    pub volume: Option<str>,
+    pub volume_24h: Option<str>,
+    pub fees_enabled: Option<bool>,
+    pub fee_rate: Option<str>,
+    pub fee_exponent: Option<str>,
+    @std.Json(omit_empty) pub description: Option<str> = .None,
+}
+
+@derive(Eq, Show, std.Json)
+pub struct MarketGroup {
+    pub id: str,
+    pub title: str,
+    pub slug: str,
+    pub active: Option<bool>,
+    pub closed: Option<bool>,
+    pub negative_risk: Option<bool>,
+    pub end_date: Option<str>,
+    pub liquidity: Option<str>,
+    pub volume: Option<str>,
+    pub markets: Vec<Market>,
+    /// Markets in this event whose metadata did not decode.
+    pub malformed_markets: u64,
+}
+
+@derive(Eq, Show)
+pub enum MarketError {
+    Json { at: u64 },
+    Missing { field: str },
+    /// Outcome labels and token ids are parallel lists; when their lengths differ no pairing is safe.
+    OutcomeMismatch { market: str, labels: u64, tokens: u64 },
+}
+
+/// The taker fee terms these fields state, for [[Order.fees]].
+pub fn Market.fees(m: Market) -> Fees {
+    if m.fees_enabled == .Some(false) { return .Free }
+    let .Some(rate) = m.fee_rate else { return .Unknown }
+    // The published formula is this one only when the exponent is 1.
+    if m.fee_exponent != .Some("1") { return .Unknown }
+    let rate_micro = parse_micro(rate) catch { _ => return .Unknown }
+    if rate_micro > SCALE { return .Unknown }
+    .Schedule(FeeSchedule { rate_micro })
+}
+
+/// The outcome whose token is `token`.
+pub fn Market.outcome_of(m: Market, token: str) -> Option<Outcome> {
+    for o in m.outcomes {
+        if o.token_id is .Some(t) { if t == token { return .Some(o.clone()) } }
+    }
+    .None
+}
+
+/// Decodes one Gamma market object.
+pub fn Market.decode(json: [u8]) -> Market fails { MarketError } {
+    market_at(std.json.Cursor.new(json)) catch {
+        std.json.Bad { at, .. } => fail .Json { at },
+        MarketError.Json { at } => fail .Json { at },
+        MarketError.Missing { field } => fail .Missing { field },
+        MarketError.OutcomeMismatch { market, labels, tokens } => fail .OutcomeMismatch { market, labels, tokens },
+    }
+}
+
+/// A page of markets: the good ones, and how many did not decode.
+pub struct MarketPage { pub markets: Vec<Market>, pub malformed: u64, pub next_cursor: Option<str> }
+
+/// Decodes `{"markets": [...], "next_cursor": ...}` or a bare array.
+pub fn MarketPage.decode(json: [u8]) -> MarketPage fails { MarketError } {
+    market_page(std.json.Cursor.new(json)) catch { std.json.Bad { at, .. } => fail .Json { at } }
+}
+
+pub struct EventPage {
+    pub events: Vec<MarketGroup>,
+    pub malformed: u64,
+    pub next_cursor: Option<str>,
+    /// Whether search says another page exists.
+    pub has_more: Option<bool>,
+}
+
+/// Decodes `{"events": [...]}` as search and event listings send it, or a bare array.
+pub fn EventPage.decode(json: [u8]) -> EventPage fails { MarketError } {
+    event_page(std.json.Cursor.new(json)) catch { std.json.Bad { at, .. } => fail .Json { at } }
+}
+
+/// Decodes one Gamma event object.
+pub fn MarketGroup.decode(json: [u8]) -> MarketGroup fails { MarketError } {
+    event_at(std.json.Cursor.new(json)) catch {
+        std.json.Bad { at, .. } => fail .Json { at },
+        MarketError.Json { at } => fail .Json { at },
+        MarketError.Missing { field } => fail .Missing { field },
+        MarketError.OutcomeMismatch { market, labels, tokens } => fail .OutcomeMismatch { market, labels, tokens },
+    }
+}
+
+priv fn market_page(c: std.json.Cursor) -> MarketPage fails { std.json.Bad } {
+    let is_list = c.kind()? is .Array
+    let list = if is_list { c } else { c.field("markets")? }
+    let (markets, malformed) = markets_in(list)?
+    MarketPage { markets, malformed, next_cursor: if is_list { .None } else { text(c, "next_cursor")? } }
+}
+
+priv fn markets_in(list: std.json.Cursor) -> (Vec<Market>, u64) fails { std.json.Bad } {
+    let out: Vec<Market> = []
+    let bad: u64 = 0
+    let it = list
+    while it.next_elem()? is .Some(m) {
+        match try Market.decode(m.raw()?) { .Ok(x) => out.push(x), .Err(_) => bad += 1 }
+    }
+    (out, bad)
+}
+
+priv fn event_page(c: std.json.Cursor) -> EventPage fails { std.json.Bad } {
+    let is_list = c.kind()? is .Array
+    let out: Vec<MarketGroup> = []
+    let bad: u64 = 0
+    let it = if is_list { c } else { c.field("events")? }
+    while it.next_elem()? is .Some(e) {
+        match try MarketGroup.decode(e.raw()?) { .Ok(x) => out.push(x), .Err(_) => bad += 1 }
+    }
+    let has_more: Option<bool> = .None
+    if !is_list { if c.opt_field("pagination")? is .Some(p) { has_more = p.opt_bool("hasMore")? } }
+    EventPage { events: out, malformed: bad, next_cursor: if is_list { .None } else { text(c, "next_cursor")? }, has_more }
+}
+
+/// A string or number field as text. Absent, null and empty all read as `.None`.
+priv fn text(c: std.json.Cursor, key: str) -> Option<str> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return .None }
+    match v.kind()? {
+        .Str => {
+            let s = v.as_str()?
+            if s.is_empty() { .None } else { .Some(s) }
+        }
+        .Number => .Some(std.text.from_utf8_lossy(v.raw()?)),
+        _ => .None,
+    }
+}
+
+priv fn required(c: std.json.Cursor, key: str) -> str fails { std.json.Bad, MarketError } {
+    let .Some(s) = text(c, key)? else { fail MarketError.Missing { field: key.clone() } }
+    s
+}
+
+/// A list of strings, sent either as a JSON array or as a string holding one.
+priv fn string_list(c: std.json.Cursor, key: str) -> Option<Vec<str>> fails { std.json.Bad } {
+    let .Some(v) = c.opt_field(key)? else { return .None }
+    match v.kind()? {
+        .Str => {
+            let inner = v.as_str()?
+            if inner.is_empty() { return .None }
+            .Some(std.json.decode<Vec<str>>(inner)?)
+        }
+        .Array => .Some(v.decode<Vec<str>>()?),
+        _ => .None,
+    }
+}
+
+priv fn market_at(c: std.json.Cursor) -> Market fails { std.json.Bad, MarketError } {
+    let id = required(c, "id")?
+    let labels = string_list(c, "outcomes")? ?? []
+    let tokens = string_list(c, "clobTokenIds")?
+    if tokens is .Some(t) {
+        if t.len() != labels.len() { fail MarketError.OutcomeMismatch { market: id, labels: labels.len(), tokens: t.len() } }
+    }
+    let outcomes: Vec<Outcome> = []
+    for i in 0..labels.len() {
+        let token_id: Option<str> = match tokens { .Some(t) => .Some(t[i].clone()), .None => .None }
+        outcomes.push(Outcome { index: i, label: labels[i].clone(), token_id })
+    }
+    let fee = c.opt_field("feeSchedule")?
+    let has_fee = if fee is .Some(f) { f.kind()? is .Object } else { false }
+    let fee_rate: Option<str> = .None
+    let fee_exponent: Option<str> = .None
+    if has_fee {
+        if fee is .Some(f) {
+            fee_rate = text(f, "rate")?
+            fee_exponent = text(f, "exponent")?
+        }
+    }
+    Market {
+        id,
+        question: required(c, "question")?,
+        slug: text(c, "slug")? ?? "",
+        condition_id: text(c, "conditionId")?,
+        outcomes,
+        active: c.opt_bool("active")?,
+        closed: c.opt_bool("closed")?,
+        accepting_orders: c.opt_bool("acceptingOrders")?,
+        order_book: c.opt_bool("enableOrderBook")?,
+        negative_risk: c.opt_bool("negRisk")?,
+        resolution_status: text(c, "resolutionStatus")?,
+        end_date: text(c, "endDate")?,
+        tick_size: text(c, "orderPriceMinTickSize")?,
+        min_order_size: text(c, "orderMinSize")?,
+        liquidity: text(c, "liquidity")?,
+        volume: text(c, "volume")?,
+        volume_24h: text(c, "volume24hr")?,
+        fees_enabled: c.opt_bool("feesEnabled")?,
+        fee_rate, fee_exponent,
+        description: text(c, "description")?,
+    }
+}
+
+priv fn event_at(c: std.json.Cursor) -> MarketGroup fails { std.json.Bad, MarketError } {
+    let markets: Vec<Market> = []
+    let bad: u64 = 0
+    if c.opt_field("markets")? is .Some(list) {
+        if list.kind()? is .Array {
+            let (good, skipped) = markets_in(list)?
+            markets = move good
+            bad = skipped
+        }
+    }
+    MarketGroup {
+        id: required(c, "id")?,
+        title: required(c, "title")?,
+        slug: text(c, "slug")? ?? "",
+        active: c.opt_bool("active")?,
+        closed: c.opt_bool("closed")?,
+        negative_risk: c.opt_bool("negRisk")?,
+        end_date: text(c, "endDate")?,
+        liquidity: text(c, "liquidity")?,
+        volume: text(c, "volume")?,
+        markets,
+        malformed_markets: bad,
+    }
+}

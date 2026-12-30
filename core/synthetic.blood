@@ -1,0 +1,93 @@
+/// Reproducible market traffic for tests, benchmarks and demonstrations. It is not market data.
+namespace polyblood
+
+/// SplitMix64: small, fast and the same everywhere.
+pub struct Rng { priv state: u64 }
+
+pub fn Rng.new(seed: u64) -> Rng { Rng { state: seed } }
+
+@overflow(wrap)
+pub fn Rng.next(mut r: Rng) -> u64 {
+    r.state = r.state + 0x9E37_79B9_7F4A_7C15
+    let z = r.state
+    z = (z ^ (z >> 30)) * 0xBF58_476D_1CE4_E5B9
+    z = (z ^ (z >> 27)) * 0x94D0_49BB_1331_11EB
+    z ^ (z >> 31)
+}
+
+/// A value from `0` up to but not including `n`.
+pub fn Rng.below(mut r: Rng, n: u64) -> u64 { r.next() % n }
+
+/// The shape of a synthetic stream.
+@derive(Copy, Eq, Show)
+pub struct SyntheticShape {
+    pub seed: u64 = 7,
+    /// Levels per side in the opening snapshot.
+    pub levels: u64 = 60,
+    pub messages: u64 = 1000,
+    pub changes_per_message: u64 = 2,
+    /// Price grid in millionths of a dollar.
+    pub tick_micro: u64 = 1000,
+}
+
+pub const SYNTHETIC_TOKEN: str = "71321045679252212594626385532706912750332728571942532289631379312455583992563"
+
+/// An opening book and `messages` consecutive price changes for one token. Bids stay below 0.5
+/// and asks at or above it, so the book never crosses. About one change in five empties a level.
+pub fn synthetic_frames(shape: SyntheticShape) -> Vec<str> {
+    let r = Rng.new(shape.seed)
+    let out: Vec<str> = [synthetic_snapshot(mut r, shape)]
+    let seq: u64 = 1
+    for m in 0..shape.messages {
+        let rows = ""
+        for i in 0..shape.changes_per_message {
+            seq += 1
+            let bid = r.below(2) == 0
+            let price = near(mut r, shape, bid)
+            let size = if r.below(5) == 0 { 0 } else { 10_000 + r.below(5_000_000_000) }
+            if i > 0 { rows.push(",") }
+            rows.push("{\"asset_id\":\"$SYNTHETIC_TOKEN\",\"price\":\"${format_micro(price)}\",\"size\":\"${format_micro(size)}\",\"side\":\"${if bid { "BUY" } else { "SELL" }}\",\"hash\":\"\",\"epoch\":\"s\",\"seq\":$seq}")
+        }
+        out.push("{\"market\":\"0x5e\",\"price_changes\":[$rows],\"timestamp\":\"${1_700_000_000_000 + m}\",\"event_type\":\"price_change\"}")
+    }
+    out
+}
+
+/// A price on one side, much more often near the middle, as real changes are.
+priv fn near(mut r: Rng, shape: SyntheticShape, bid: bool) -> u64 {
+    let slots = 500_000 / shape.tick_micro
+    let spread = std.num.min(r.below(slots), std.num.min(r.below(slots), r.below(slots)))
+    if bid { 500_000 - (std.num.min(spread, slots - 2) + 1) * shape.tick_micro } else { 500_000 + spread * shape.tick_micro }
+}
+
+priv fn synthetic_snapshot(mut r: Rng, shape: SyntheticShape) -> str {
+    let bids = ""
+    let asks = ""
+    let n = std.num.min(shape.levels, 500_000 / shape.tick_micro - 1)
+    // Bids ascending and asks descending: upstream sends the best level last on both sides.
+    for i in 0..n {
+        let far = (n - i) * shape.tick_micro
+        let comma = if i > 0 { "," } else { "" }
+        bids.push("$comma{\"price\":\"${format_micro(500_000 - far)}\",\"size\":\"${format_micro(10_000 + r.below(5_000_000_000))}\"}")
+        asks.push("$comma{\"price\":\"${format_micro(500_000 + far - shape.tick_micro)}\",\"size\":\"${format_micro(10_000 + r.below(5_000_000_000))}\"}")
+    }
+    "[{\"market\":\"0x5e\",\"asset_id\":\"$SYNTHETIC_TOKEN\",\"timestamp\":\"1700000000000\",\"hash\":\"\",\"epoch\":\"s\",\"seq\":1,\"bids\":[$bids],\"asks\":[$asks],\"tick_size\":\"${format_micro(shape.tick_micro)}\",\"event_type\":\"book\"}]"
+}
+
+/// The same stream as a complete, sealed capture: one line per element.
+pub fn synthetic_capture(shape: SyntheticShape, version: str) -> Vec<str> fails { WireError } {
+    let tokens: Vec<str> = [SYNTHETIC_TOKEN.clone()]
+    let s = Session.new(tokens)
+    let w = CaptureWriter.new()
+    let out: Vec<str> = [CaptureWriter.header(version, "2026-01-01T00:00:00Z", "synthetic seed ${shape.seed}", tokens)]
+    s.open(1)
+    out.push(w.open(1, 0))
+    let at: u64 = 0
+    for f in synthetic_frames(shape) {
+        at += 500
+        out.push(w.frame(1, at, f))
+        let _ = s.apply(f, 1, at)?
+    }
+    out.push(w.end(at, s))
+    out
+}

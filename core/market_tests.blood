@@ -1,0 +1,42 @@
+namespace polyblood.market_tests
+
+priv const FULL: str = r#"{"id":"7","question":"¿Lloverá mañana? 🌧","conditionId":"0xabc","slug":"rain","outcomes":"[\"No\", \"Yes\"]","clobTokenIds":"[\"107505882767731489358349912513945399560393482969656700824895970500493757150417\", \"2\"]","active":true,"closed":false,"orderPriceMinTickSize":0.001,"orderMinSize":5,"liquidity":"618289.56316669","volume24hr":0,"feesEnabled":true,"feeSchedule":{"exponent":1,"rate":0.05,"takerOnly":true},"novel":{"x":1}}"#
+
+test "outcomes keep their own labels, order and exact token ids" {
+    let m = polyblood.Market.decode(FULL)?
+    assert m.question == "¿Lloverá mañana? 🌧"
+    assert m.outcomes[0].label == "No"
+    assert m.outcomes[0].token_id == .Some("107505882767731489358349912513945399560393482969656700824895970500493757150417")
+    assert m.outcome_of("2") is .Some(polyblood.Outcome { index: 1, .. })
+    assert m.tick_size == .Some("0.001") && m.liquidity == .Some("618289.56316669")
+}
+
+test "absent fields are none and zero is zero" {
+    let m = polyblood.Market.decode(FULL)?
+    assert m.volume_24h == .Some("0") && m.volume is .None && m.negative_risk is .None
+}
+
+test "fee terms are used only when the published formula applies" {
+    assert polyblood.Market.decode(FULL)?.fees() == .Schedule(polyblood.FeeSchedule { rate_micro: 50_000 })
+    assert polyblood.Market.decode(FULL.replace("\"exponent\":1", "\"exponent\":2"))?.fees() == .Unknown
+    assert polyblood.Market.decode(FULL.replace("\"feesEnabled\":true", "\"feesEnabled\":false"))?.fees() == .Free
+    assert polyblood.Market.decode(r#"{"id":"1","question":"q","feeSchedule":null}"#)?.fees() == .Unknown
+}
+
+test "native arrays and more than two outcomes decode too" {
+    let m = polyblood.Market.decode(r#"{"id":"1","question":"q","outcomes":["a","b","c"],"clobTokenIds":["1","2","3"]}"#)?
+    assert m.outcomes.len() == 3
+}
+
+test "labels and tokens of different lengths are never paired" {
+    let bad = r#"{"id":"1","question":"q","outcomes":["a","b"],"clobTokenIds":["1"]}"#
+    assert (try polyblood.Market.decode(bad)) == .Err(.OutcomeMismatch { market: "1", labels: 2, tokens: 1 })
+}
+
+test "a page counts the markets it had to leave out" {
+    let page = polyblood.MarketPage.decode("{\"markets\":[$FULL,{\"id\":\"9\"}],\"next_cursor\":\"abc\"}")?
+    assert page.markets.len() == 1 && page.malformed == 1 && page.next_cursor == .Some("abc")
+    let search = polyblood.EventPage.decode("{\"events\":[{\"id\":\"3\",\"title\":\"t\",\"markets\":[$FULL]}],\"pagination\":{\"hasMore\":true}}")?
+    assert search.events[0].markets.len() == 1 && search.has_more == .Some(true) && search.next_cursor is .None
+    assert (try polyblood.MarketPage.decode("<html>")) is .Err(.Json { .. })
+}

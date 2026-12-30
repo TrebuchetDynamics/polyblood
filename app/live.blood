@@ -1,0 +1,321 @@
+/// `watch` and `record`: one loop over a feed, with a choice of what to show.
+namespace polyblood_cli
+
+/// How a live command ended.
+@derive(Copy, Eq, Show)
+pub enum Ending { Finished, Interrupted, GaveUp }
+
+@derive(Copy, Eq, Show)
+pub enum Display { Nothing, Json, Lines, Screen }
+
+@derive(std.Json)
+priv struct StatusView { schema: str, kind: str, state: str, generation: u64, elapsed_us: u64, detail: str }
+
+priv fn print_status(state: str, generation: u64, elapsed_us: u64, detail: str) needs { std.sys.Stdio } fails { Failure } {
+    let v = StatusView { schema: SCHEMA.clone(), kind: "status", state: state.clone(), generation, elapsed_us, detail: detail.clone() }
+    file(try std.sys.Stdio.write_out("${std.json.encode(v)}\n"))?
+}
+
+/// Prints one feed event for machines or for a plain log.
+priv fn print_notice(f: polyblood_net.Feed, n: polyblood_net.Notice, show: Display, depth: u64, mut last: Vec<str>) needs { std.sys.Stdio } fails { Failure } {
+    let now = f.link.last_receive_us
+    match n {
+        .Frame { applied, refused, .. } => {
+            if refused is .Some(why) { std.sys.Stdio.eprintln("polyblood: a frame was refused: $why") }
+            if !applied.changed { return }
+            for i in 0..f.session.tokens.len() {
+                let t = f.session.tokens[i]
+                if t.updated_us != now { continue }
+                if show is .Json {
+                    let v = num(try quote_view(t, "book", "stream", true, .Some(depth)))?
+                    v.elapsed_us = .Some(now)
+                    file(try std.sys.Stdio.write_out("${std.json.encode(v)}\n"))?
+                } else {
+                    // A line only when something in it changed.
+                    let line = quote_text(num(try quote_view(t, "quote", "stream", true, .None))?)
+                    if line == last[i] { continue }
+                    file(try std.sys.Stdio.write_out("${left(short_token(t.token), 14)} $line"))?
+                    last[i] = line
+                }
+            }
+        }
+        .Opened { generation } => if show is .Json { print_status("connected", generation, now, "")? } else { std.sys.Stdio.eprintln("connected") },
+        .Resync { token } => {
+            let id = f.session.tokens[token].token
+            if show is .Json { print_status("resynchronizing", f.link.generation, now, id)? } else { std.sys.Stdio.eprintln("resynchronizing ${short_token(id)}") }
+        }
+        .Dropped { generation, reason, detail } => {
+            if show is .Json { print_status("disconnected", generation, now, "$reason: $detail")? } else { std.sys.Stdio.eprintln("disconnected: $reason: $detail") }
+        }
+        .Idle | .Stopped => (),
+    }
+}
+
+/// The first and last digits, enough to tell a few tokens apart.
+pub fn short_token(t: str) -> str {
+    if t.len() <= 12 { return t.clone() }
+    "${t[0..5]}..${t[t.len() - 5..t.len()]}"
+}
+
+pub struct LivePlan {
+    pub tokens: Vec<str>,
+    pub show: Display,
+    pub depth: u64,
+    pub seconds: Option<u64>,
+    pub refresh: u64,
+    pub max_attempts: u64,
+    pub record: Option<str>,
+    pub record_json: bool,
+}
+
+pub struct LiveResult { pub ending: Ending, pub recording: Option<RecordingView> }
+
+/// Follows the plan's tokens until its time is up, the user stops it, or connecting fails for good.
+pub fn follow(plan: LivePlan, titles: Vec<str>) -> LiveResult
+    needs { std.sys.Host, tls.Tls, http.HostLookup, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Failure } {
+    let options = polyblood_net.FeedOptions { link: polyblood.LinkConfig { max_attempts: plan.max_attempts } }
+    let config = polyblood_net.Config { endpoints: endpoints() }
+    match try polyblood_net.check_tokens(plan.tokens) { .Ok(_) => (), .Err(e) => fail Failure.of_net(e) }
+    let rec: Option<Recorder> = match plan.record {
+        .Some(path) => .Some(Recorder.create(path, config.endpoints.stream, plan.tokens)?),
+        .None => .None,
+    }
+    match move try polyblood_net.Feed.new(config, plan.tokens, options) {
+        .Err(e) => {
+            match move rec { .Some(r) => r.abandon(), .None => () }
+            fail Failure.of_net(e)
+        }
+        .Ok(feed) => {
+            let ended = if plan.show is .Screen { try screen_loop(mut feed, mut rec, plan, titles) } else { try plain_loop(mut feed, mut rec, plan) }
+            let now = feed.now_us()
+            let session = polyblood_net.Feed.close(move feed)
+            match move rec {
+                .None => LiveResult { ending: ended?, recording: .None },
+                .Some(r) => match ended {
+                    .Ok(ending) => LiveResult { ending, recording: .Some(r.finish(now, session)?) },
+                    .Err(e) => { r.abandon(); fail e.clone() }
+                },
+            }
+        }
+    }
+}
+
+priv fn past(plan: LivePlan, now_us: u64) -> bool {
+    match plan.seconds { .Some(s) => now_us >= s * 1_000_000, .None => false }
+}
+
+/// Writes `n` to the capture, when there is one.
+priv fn note(mut rec: Option<Recorder>, n: polyblood_net.Notice, f: polyblood_net.Feed) needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let at = if n is .Frame { .. } { f.link.last_receive_us } else { f.now_us() }
+    match move std.mem.replace(mut rec, .None) {
+        .None => (),
+        .Some(r) => {
+            let done = try r.note(n, at)
+            match move std.mem.replace(mut rec, .Some(move r)) { .Some(old) => old.abandon(), .None => () }
+            done?
+        }
+    }
+}
+
+priv fn plain_loop(mut f: polyblood_net.Feed, mut rec: Option<Recorder>, plan: LivePlan) -> Ending
+    needs { std.sys.Host, tls.Tls, http.HostLookup } fails { Failure } {
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Failure.of_file(e) }
+    let last: Vec<str> = []
+    for _ in plan.tokens { last.push("") }
+    let out: Result<Ending, Failure> = try {
+        loop {
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { break Ending.Interrupted }
+            let now = f.now_us()
+            if past(plan, now) { break Ending.Finished }
+            let n = f.next(now + 100_000)
+            note(mut rec, n, f)?
+            if !(plan.show is .Nothing) { print_notice(f, n, plan.show, plan.depth, mut last)? }
+            if n is .Stopped { break Ending.GaveUp }
+        }
+    }
+    let _ = try std.sys.Signals.close(move signals)
+    out?
+}
+
+/// A key the live screen understands.
+@derive(Copy, Eq, Show)
+pub enum Key { Quit, Interrupt, Freeze, Up, Down, More, Less, Resync, Help, Next }
+
+/// Keys in raw terminal input. Escape sequences other than the arrows are skipped whole, so a
+/// focus or size report is never mistaken for typing.
+pub fn keys(raw: [u8]) -> Vec<Key> {
+    let out: Vec<Key> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let b = raw[i]
+        i += 1
+        if b == 27 {
+            if i >= raw.len() { out.push(.Quit); break }
+            if raw[i] != '[' && raw[i] != 'O' { i += 1; continue }
+            i += 1
+            // Parameters end at the first byte from `@` to `~`.
+            while i < raw.len() && (raw[i] < 64 || raw[i] > 126) { i += 1 }
+            if i < raw.len() {
+                if raw[i] == 'A' { out.push(.Up) } else if raw[i] == 'B' { out.push(.Down) }
+                i += 1
+            }
+            continue
+        }
+        match b {
+            3 => out.push(.Interrupt),
+            9 => out.push(.Next),
+            'q' | 'Q' => out.push(.Quit),
+            ' ' => out.push(.Freeze),
+            '+' | '=' => out.push(.More),
+            '-' => out.push(.Less),
+            'r' | 'R' => out.push(.Resync),
+            'h' | 'H' | '?' => out.push(.Help),
+            _ => (),
+        }
+    }
+    out
+}
+
+/// What the live screen shows, apart from the feed itself.
+pub struct ScreenState {
+    pub titles: Vec<str>,
+    pub token: u64 = 0,
+    pub depth: u64 = 10,
+    /// Levels skipped from the best price.
+    pub scroll: u64 = 0,
+    pub help: bool = false,
+    pub color: bool = true,
+    pub recording: bool = false,
+    pub note: str = "",
+}
+
+/// Applies one key that only changes the view.
+pub fn ScreenState.press(mut s: ScreenState, k: Key, tokens: u64) {
+    match k {
+        .Up => s.scroll = s.scroll.saturating_sub(1),
+        .Down => s.scroll += 1,
+        .More => s.depth = std.num.min(s.depth + 1, 100),
+        .Less => s.depth = std.num.max(s.depth.saturating_sub(1), 1),
+        .Help => s.help = !s.help,
+        .Next => { s.token = (s.token + 1) % tokens; s.scroll = 0 }
+        .Quit | .Interrupt | .Freeze | .Resync => (),
+    }
+}
+
+priv fn paint(s: ScreenState, code: str, text: str) -> str { if s.color { "\x1b[${code}m$text\x1b[0m" } else { text.clone() } }
+
+/// `text` cut to `width` bytes at a character boundary.
+priv fn fit(text: str, width: u64) -> str {
+    if text.len() <= width { return text.clone() }
+    let n = width
+    let raw = std.bytes.of_str(text)
+    while n > 0 && raw[n] >= 128 && raw[n] < 192 { n -= 1 }
+    text[0..n].clone()
+}
+
+/// One full screen as lines, at most `rows` of them. Pure, so it can be tested without a terminal.
+pub fn render(s: ScreenState, session: polyblood.Session, link: polyblood.Link, now_us: u64, rows: u64, cols: u64) -> Vec<str> {
+    let t = session.tokens[s.token]
+    let live = t.sync is .Live && link.state is .Live | .Recovering | .Synchronizing
+    let out: Vec<str> = []
+    let tab = if session.tokens.len() > 1 { "[${s.token + 1}/${session.tokens.len()}] " } else { "" }
+    out.push(paint(s, "1", fit("$tab${printable(s.titles[s.token])}", cols)))
+    let word = match t.sync {
+        .Live => if live { "LIVE" } else { "STALE" },
+        .Awaiting => "WAITING FOR SNAPSHOT", .Resolved => "RESOLVED", _ => "OUT OF SYNC",
+    }
+    let age = (now_us - t.updated_us) / 1000
+    let state = "$word  ${link.state}  updated ${if t.updated_us == 0 { "never" } else { "$age ms ago" }}"
+    out.push(paint(s, if live { "32" } else { "31" }, fit(state, cols)))
+    let q = t.book.liquidity(.Some(polyblood.Price.ZERO)) catch { _ => return out }
+    out.push(fit("spread ${price_or_dash(q.spread)}   mid ${price_or_dash(q.midpoint)}   last ${match t.last_trade { .Some(x) => x.price.to_text(), .None => "-" }}", cols))
+    out.push("")
+    // Header, gap, column names, middle rule and two footer lines are fixed; ladders share the rest.
+    let room = if rows > 10 { (rows - 8) / 2 } else { 1 }
+    let depth = std.num.min(s.depth, room)
+    let widest: u64 = 1
+    for side in [polyblood.Side.Bid, polyblood.Side.Ask] {
+        for i in 0..depth { if t.book.level(side, s.scroll + i) is .Some(l) { widest = std.num.max(widest, l.shares.micro()) } }
+    }
+    out.push(fit("     price            shares", cols))
+    let i = depth
+    while i > 0 {
+        i -= 1
+        if t.book.level(.Ask, s.scroll + i) is .Some(l) { out.push(row(s, l, widest, cols, "31")) }
+    }
+    out.push(fit("  ----------", cols))
+    for j in 0..depth { if t.book.level(.Bid, s.scroll + j) is .Some(l) { out.push(row(s, l, widest, cols, "32")) } }
+    out.push("")
+    if s.help { out.push(fit("Up/Down scroll  +/- depth  Tab token  Space freeze  R resync  Q quit", cols)) } else {
+        out.push(fit("${t.stats.changes} changes  ${t.stats.resyncs} resyncs  ${link.drops} drops${if s.recording { "  REC" } else { "" }}${s.note}   H help", cols))
+    }
+    out.truncate(rows)
+    out
+}
+
+priv fn price_or_dash(p: Option<polyblood.Price>) -> str { match p { .Some(x) => x.to_text(), .None => "-" } }
+
+priv fn row(s: ScreenState, l: polyblood.Level, widest: u64, cols: u64, code: str) -> str {
+    let text = fit("  ${right(l.price.to_text(), 8)} ${right(l.shares.to_text(), 17)} ", cols)
+    let room = std.num.min(cols.saturating_sub(text.len()), 40)
+    // The widest level fills the bar; sizes reach 10^18, so divide before multiplying.
+    let bar = std.num.min(l.shares.micro() / (widest / std.num.max(room, 1) + 1), room)
+    let mark = ""
+    for _ in 0..bar { mark.push("#") }
+    "$text${paint(s, code, mark)}"
+}
+
+priv fn screen_loop(mut f: polyblood_net.Feed, mut rec: Option<Recorder>, plan: LivePlan, titles: Vec<str>) -> Ending
+    needs { std.sys.Host, tls.Tls, http.HostLookup, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Failure } {
+    let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
+    if host.status() != 0 {
+        let _ = terminal.Host.close(move host)
+        fail Failure.usage("This terminal cannot show the live screen. Use --plain or --json.")
+    }
+    let state = ScreenState { titles: titles.clone(), depth: std.num.max(plan.depth, 1), color: std.sys.Env.var("NO_COLOR") is .None, recording: plan.record is .Some(_) }
+    let frozen = false
+    let every = 1_000_000 / std.num.max(std.num.min(plan.refresh, 60), 1)
+    let draw_at: u64 = 0
+    let input: Vec<u8> = std.Vec.filled(1024, 0)
+    let out: Result<Ending, Failure> = try {
+        loop {
+            let now = f.now_us()
+            if past(plan, now) { break Ending.Finished }
+            let n = f.next(now + 15_000)
+            note(mut rec, n, f)?
+            if n is .Stopped { break Ending.GaveUp }
+            if n is .Dropped { reason, .. } { state.note = "  last drop: $reason" }
+            let got = host.read(std.sys.Clock.now(), mut input)
+            if got < 0 { break Ending.Finished }
+            let stop: Option<Ending> = .None
+            for k in keys(input[0..got.to_u64()]) {
+                match k {
+                    .Quit => stop = .Some(.Finished),
+                    .Interrupt => stop = .Some(.Interrupted),
+                    .Freeze => { frozen = !frozen; draw_at = 0 }
+                    .Resync => if f.link.state is .Live | .Recovering {
+                        let r = f.resync(state.token)
+                        note(mut rec, r, f)?
+                    },
+                    other => { state.press(other, plan.tokens.len()); draw_at = 0 }
+                }
+            }
+            if stop is .Some(e) { break e }
+            if now >= draw_at && !frozen {
+                draw_at = now + every
+                let size = host.size()
+                let page = "\x1b[?2026h\x1b[H"
+                for line in render(state, f.session, f.link, now, size.ws_row.to_u64() - 1, size.ws_col.to_u64()) { page.push("$line\x1b[K\r\n") }
+                page.push("\x1b[J\x1b[?2026l")
+                if !host.write(page) { break Ending.Finished }
+            }
+        }
+    }
+    let _ = terminal.Host.close(move host)
+    out?
+}
+
+/// The text summary of a finished recording.
+pub fn recording_text(r: RecordingView) -> str {
+    "recorded ${r.frames} frames (${r.bytes} bytes, ${r.records} records) in ${r.elapsed_ms} ms to ${r.file}\n${r.drops} reconnects, ${r.resyncs} resyncs. Replay it with: polyblood replay ${r.file}\n"
+}

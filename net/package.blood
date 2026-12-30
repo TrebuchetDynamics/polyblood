@@ -1,0 +1,12 @@
+/// `polyblood_net`: public Polymarket REST endpoints and the market WebSocket. Read only: there
+/// is no signing, no credential and no order endpoint anywhere in this package.
+Package {
+    name: "polyblood_net"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "polyblood" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

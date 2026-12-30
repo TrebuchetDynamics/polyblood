@@ -1,0 +1,284 @@
+/// The command line. Help, errors and shell completions all come from these types.
+namespace polyblood_cli
+
+/// Output and network options shared by commands that make a request.
+@derive(cli.Command)
+pub struct Common {
+    @cli.Command(help: "Print one versioned JSON document on stdout")
+    json: bool = false,
+    @cli.Command(help: "Give up on a request after this many milliseconds", env: "POLYBLOOD_TIMEOUT_MS", default: "15000")
+    timeout_ms: u64,
+}
+
+@derive(cli.Command)
+pub struct SearchArgs {
+    @cli.Command(positional: true, help: "Words to look for")
+    query: str,
+    @cli.Command(short: "n", help: "Most events to return", default: "10")
+    limit: u64,
+    @cli.Command(help: "Result page, from 1", default: "1")
+    page: u64,
+    common: Common,
+}
+
+@derive(cli.Command)
+pub struct ListArgs {
+    @cli.Command(help: "Only open markets", conflicts: "closed")
+    active: bool = false,
+    @cli.Command(help: "Only closed markets")
+    closed: bool = false,
+    @cli.Command(short: "n", help: "Most rows to return", default: "20")
+    limit: u64,
+    @cli.Command(help: "Upstream field to sort by, largest first, such as volume24hr or liquidity")
+    order: Option<str> = .None,
+    @cli.Command(help: "Sort smallest first")
+    ascending: bool = false,
+    @cli.Command(help: "Only this upstream tag id")
+    tag: Option<u64> = .None,
+    @cli.Command(help: "Continue after a previous page's next_cursor")
+    after: Option<str> = .None,
+    common: Common,
+}
+
+@derive(cli.Command)
+pub struct KeyArgs {
+    @cli.Command(positional: true, help: "Numeric id or slug")
+    key: str,
+    common: Common,
+}
+
+@derive(cli.Command)
+pub enum MarketsCommand {
+    @cli.Command(help: "List markets")
+    List(ListArgs),
+    @cli.Command(help: "Show one market with its outcomes and token ids")
+    Show(KeyArgs),
+}
+
+@derive(cli.Command)
+pub enum EventsCommand {
+    @cli.Command(help: "List events")
+    List(ListArgs),
+    @cli.Command(help: "Show one event and its markets")
+    Show(KeyArgs),
+}
+
+@derive(cli.Command)
+pub struct BookArgs {
+    @cli.Command(positional: true, help: "Outcome token id")
+    token: str,
+    @cli.Command(short: "d", help: "Price levels to show on each side", default: "10")
+    depth: u64,
+    common: Common,
+}
+
+@derive(cli.Command)
+pub struct TokenArgs {
+    @cli.Command(positional: true, help: "Outcome token id")
+    token: str,
+    common: Common,
+}
+
+@derive(cli.Command)
+pub struct LiquidityArgs {
+    @cli.Command(positional: true, help: "Outcome token id")
+    token: str,
+    @cli.Command(help: "Only count levels within this distance of the best price, such as 0.05")
+    within: Option<str> = .None,
+    common: Common,
+}
+
+@derive(cli.Command)
+pub struct EstimateArgs {
+    @cli.Command(positional: true, help: "Outcome token id")
+    token: str,
+    @cli.Command(help: "Shares to trade", conflicts: "budget")
+    shares: Option<str> = .None,
+    @cli.Command(help: "Most dollars to spend before fees; buys only")
+    budget: Option<str> = .None,
+    @cli.Command(help: "Worst acceptable price")
+    limit_price: Option<str> = .None,
+    @cli.Command(help: "Skip the fee lookup and report gross figures only")
+    no_fees: bool = false,
+    common: Common,
+}
+
+@derive(cli.Command)
+pub enum EstimateCommand {
+    @cli.Command(help: "Estimate buying from the asks")
+    Buy(EstimateArgs),
+    @cli.Command(help: "Estimate selling into the bids")
+    Sell(EstimateArgs),
+}
+
+@derive(cli.Command)
+pub struct HistoryArgs {
+    @cli.Command(positional: true, help: "Outcome token id")
+    token: str,
+    @cli.Command(help: "Window: 1h, 6h, 1d, 1w, 1m or max", default: "1d")
+    interval: str,
+    @cli.Command(help: "Seconds per point")
+    bucket_seconds: Option<u64> = .None,
+    @cli.Command(short: "n", help: "Most points to return", default: "100")
+    limit: u64,
+    @cli.Command(help: "Continue after a previous page's next_cursor")
+    after: Option<str> = .None,
+    common: Common,
+}
+
+@derive(cli.Command)
+pub struct TradesArgs {
+    @cli.Command(positional: true, help: "Market id, slug or condition id")
+    market: str,
+    @cli.Command(short: "n", help: "Most trades to return", default: "20")
+    limit: u64,
+    @cli.Command(help: "Continue after a previous page's next_cursor")
+    after: Option<str> = .None,
+    common: Common,
+}
+
+@derive(cli.Command)
+pub struct WatchArgs {
+    @cli.Command(positional: true, help: "Outcome token ids")
+    tokens: Vec<str>,
+    @cli.Command(short: "d", help: "Price levels to show on each side", default: "10")
+    depth: u64,
+    @cli.Command(help: "Print one JSON object per line")
+    json: bool = false,
+    @cli.Command(help: "Print plain lines even on a terminal")
+    plain: bool = false,
+    @cli.Command(help: "Also record every frame to this new file")
+    record: Option<str> = .None,
+    @cli.Command(help: "Stop after this many seconds")
+    seconds: Option<u64> = .None,
+    @cli.Command(help: "Screen updates per second", default: "20")
+    refresh: u64,
+    @cli.Command(help: "Stop after this many failed connection attempts in a row; 0 never stops", default: "0")
+    max_attempts: u64,
+}
+
+@derive(cli.Command)
+pub struct RecordArgs {
+    @cli.Command(positional: true, help: "Outcome token ids")
+    tokens: Vec<str>,
+    @cli.Command(short: "o", help: "New file to write; an existing file is never replaced")
+    output: str,
+    @cli.Command(help: "Stop after this many seconds")
+    seconds: Option<u64> = .None,
+    @cli.Command(help: "Print the summary as JSON")
+    json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct ReplayArgs {
+    @cli.Command(positional: true, help: "Capture file")
+    file: str,
+    @cli.Command(help: "Stop after this record", conflicts: "verify")
+    at: Option<u64> = .None,
+    @cli.Command(help: "Stop at this many milliseconds into the capture", conflicts: "verify")
+    until_ms: Option<u64> = .None,
+    @cli.Command(help: "Play at this multiple of the recorded pace instead of as fast as possible")
+    speed: Option<u64> = .None,
+    @cli.Command(help: "Print every change as a JSON line")
+    events: bool = false,
+    @cli.Command(help: "Estimate buying this many shares at the end point")
+    buy: Option<str> = .None,
+    @cli.Command(help: "Estimate selling this many shares at the end point", conflicts: "buy")
+    sell: Option<str> = .None,
+    @cli.Command(help: "Outcome token to estimate for; the first one by default")
+    token: Option<str> = .None,
+    @cli.Command(help: "Only check integrity and the sealed books")
+    verify: bool = false,
+    @cli.Command(help: "Accept a capture that was cut short and mark the result partial")
+    allow_partial: bool = false,
+    @cli.Command(short: "d", help: "Price levels to show on each side", default: "10")
+    depth: u64,
+    @cli.Command(help: "Print one versioned JSON document on stdout")
+    json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct BenchArgs {
+    @cli.Command(positional: true, help: "orderbook, decode, estimate, pipeline or replay; all by default")
+    group: Option<str> = .None,
+    @cli.Command(positional: true, help: "Capture file for replay")
+    file: Option<str> = .None,
+    @cli.Command(help: "Smaller workloads, for checking that benchmarks still run")
+    quick: bool = false,
+    @cli.Command(help: "Write the synthetic capture to this new file instead of measuring")
+    export: Option<str> = .None,
+    @cli.Command(help: "Print one versioned JSON document on stdout")
+    json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct DoctorArgs {
+    @cli.Command(help: "Also reach the public endpoints")
+    network: bool = false,
+    @cli.Command(help: "Print one versioned JSON document on stdout")
+    json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct JsonFlag {
+    @cli.Command(help: "Print one versioned JSON document on stdout")
+    json: bool = false,
+}
+
+@derive(cli.Command)
+pub struct SchemaName {
+    @cli.Command(positional: true, help: "Schema name")
+    name: str,
+}
+
+@derive(cli.Command)
+pub enum SchemaCommand {
+    @cli.Command(help: "List schema names")
+    List(JsonFlag),
+    @cli.Command(help: "Print one JSON Schema")
+    Show(SchemaName),
+}
+
+/// Polymarket at native speed: public market data, live books, fill estimates and replay.
+@derive(cli.Command)
+@cli.Command(name: "polyblood", version: "0.1.0", after_help: "Read only: no command signs, sends or cancels an order.\nIndependent project; not affiliated with Polymarket.")
+pub enum Command {
+    @cli.Command(help: "Find active events and markets by text")
+    Search(SearchArgs),
+    @cli.Command(help: "List or show markets")
+    Markets(MarketsCommand),
+    @cli.Command(help: "List or show events")
+    Events(EventsCommand),
+    @cli.Command(help: "Turn a market or event slug into token ids")
+    Resolve(KeyArgs),
+    @cli.Command(help: "Show a token's order book")
+    Book(BookArgs),
+    @cli.Command(help: "Show best prices, spread and midpoint")
+    Quote(TokenArgs),
+    @cli.Command(help: "Show only the spread")
+    Spread(TokenArgs),
+    @cli.Command(help: "Show depth, notional and imbalance")
+    Liquidity(LiquidityArgs),
+    @cli.Command(help: "Estimate a fill against the current book")
+    Estimate(EstimateCommand),
+    @cli.Command(help: "Show a token's price history")
+    History(HistoryArgs),
+    @cli.Command(help: "Show a market's recent trades")
+    Trades(TradesArgs),
+    @cli.Command(help: "Follow live books")
+    Watch(WatchArgs),
+    @cli.Command(help: "Record live frames for replay")
+    Record(RecordArgs),
+    @cli.Command(help: "Replay a capture offline")
+    Replay(ReplayArgs),
+    @cli.Command(help: "Measure this build on synthetic workloads")
+    Bench(BenchArgs),
+    @cli.Command(help: "Check this installation")
+    Doctor(DoctorArgs),
+    @cli.Command(help: "List what this build can do")
+    Capabilities(JsonFlag),
+    @cli.Command(help: "Describe the JSON this build prints")
+    Schema(SchemaCommand),
+    @cli.Command(help: "Print the version")
+    Version(JsonFlag),
+}

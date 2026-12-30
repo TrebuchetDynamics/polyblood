@@ -1,0 +1,225 @@
+/// The live market stream: one connection, many tokens, pulled by the caller.
+///
+/// Everything runs on the caller's thread. There is no internal queue to overflow: when the
+/// caller is slow, unread frames wait in the socket and TCP slows the sender. Decisions belong to
+/// `polyblood.Link` and `polyblood.Session`; this file only moves bytes and reads the clock.
+namespace polyblood_net
+
+pub struct FeedOptions {
+    pub link: polyblood.LinkConfig = polyblood.LinkConfig {},
+    pub max_frame_bytes: u64 = 4_194_304,
+    pub connect_timeout_ms: u64 = 10_000,
+}
+
+/// What [[Feed.next]] did.
+@derive(Eq, Show)
+pub enum Notice {
+    /// Connected and subscribed; every book waits for a fresh snapshot.
+    Opened { generation: u64 },
+    /// One text frame, already applied. `refused` says why it did not decode.
+    Frame { payload: str, applied: polyblood.Applied, refused: Option<str> },
+    /// A fresh snapshot was requested for the token at this position.
+    Resync { token: u64 },
+    Dropped { generation: u64, reason: polyblood.DropReason, detail: str },
+    /// The deadline passed with nothing to report.
+    Idle,
+    /// Closed, or out of attempts.
+    Stopped,
+}
+
+pub linear struct Feed {
+    pub session: polyblood.Session,
+    pub link: polyblood.Link,
+    priv conn: Option<http.WsConn>,
+    priv options: FeedOptions,
+    priv url: str,
+    priv start_ns: u64,
+}
+
+/// A usable subscription list: at least one token, each valid, none repeated.
+pub fn check_tokens(tokens: [str]) fails { Error } {
+    if tokens.len() == 0 { fail .InvalidArgument { detail: "at least one token is required" } }
+    for i in 0..tokens.len() {
+        check_token(tokens[i])?
+        for j in 0..i { if tokens[i] == tokens[j] { fail .InvalidArgument { detail: "a token is listed twice" } } }
+    }
+}
+
+/// A feed for `tokens`. Nothing is sent until the first [[Feed.next]].
+pub fn Feed.new(c: Config, tokens: [str], move options: FeedOptions) -> Feed needs { std.sys.Clock } fails { Error } {
+    check_tokens(tokens)?
+    Feed {
+        session: polyblood.Session.new(tokens), link: polyblood.Link.new(options.link), conn: .None, options,
+        url: c.endpoints.stream.clone(), start_ns: std.sys.Clock.now(),
+    }
+}
+
+/// Monotonic microseconds since the feed was created.
+pub fn Feed.now_us(f: Feed) -> u64 needs { std.sys.Clock } { (std.sys.Clock.now() - f.start_ns) / 1000 }
+
+/// The frame that opens a subscription. Tokens are digits, so nothing needs escaping.
+pub fn subscribe_text(tokens: [polyblood.TokenBook]) -> str {
+    let out = "{\"assets_ids\":["
+    for i in 0..tokens.len() { out.push(if i == 0 { "\"${tokens[i].token}\"" } else { ",\"${tokens[i].token}\"" }) }
+    out.push("],\"type\":\"market\",\"custom_feature_enabled\":true}")
+    out
+}
+
+priv fn operation_text(token: str, operation: str) -> str { "{\"assets_ids\":[\"$token\"],\"operation\":\"$operation\"}" }
+
+/// Does the next thing the connection needs and reports it. Returns `Idle` once `until_us`
+/// passes, so a caller can redraw or check for keys between calls.
+pub fn Feed.next(mut f: Feed, until_us: u64) -> Notice
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    loop {
+        let now = f.now_us()
+        if f.conn is .Some(_) {
+            if lost_token(f.session) is .Some(at) { return f.resync(at) }
+        }
+        match f.link.poll(now) {
+            .Stop => return .Stopped,
+            .Connect => return connect(mut f),
+            .Drop { reason } => return hang_up(mut f, reason, "$reason"),
+            .SendPing => {
+                if send(mut f, "PING") is .Some(why) { return hang_up(mut f, .TransportError, why) }
+                f.link.pinged(f.now_us())
+            }
+            .Wait { until_us: due } => {
+                let stop = std.num.min(due, until_us)
+                if f.conn is .None {
+                    // Backing off: sleep in short steps so the caller stays responsive.
+                    if now < stop { std.time.sleep(std.time.nanos((stop - now) * 1000)) }
+                    if f.now_us() >= until_us { return .Idle }
+                    continue
+                }
+                match receive(mut f, stop) {
+                    .Text(payload) => return deliver(mut f, move payload),
+                    .Nothing => if f.now_us() >= until_us { return .Idle },
+                    .Closed(why) => return hang_up(mut f, .RemoteClosed, why),
+                    .Broken(why) => return hang_up(mut f, .TransportError, why),
+                }
+            }
+        }
+    }
+}
+
+/// Closes the connection, politely if it still answers, and consumes the feed.
+pub fn Feed.close(move f: Feed) -> polyblood.Session
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let Feed { session, link: _, conn, options: _, url: _, start_ns: _ } = move f
+    match move conn {
+        .Some(c) => http.WsConn.close(move c, http.WsClose.normal(), 1_000),
+        .None => (),
+    }
+    session
+}
+
+priv fn deadline(f: Feed, at_us: u64) -> u64 { f.start_ns + at_us * 1000 }
+
+priv fn lost_token(s: polyblood.Session) -> Option<u64> {
+    for i in 0..s.tokens.len() {
+        if !(s.tokens[i].sync is .Live | .Awaiting | .Resolved) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn connect(mut f: Feed) -> Notice
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, tls.Tls } {
+    let generation = f.link.connecting()
+    let local = is_loopback(f.url)
+    let config = http.WsDialConfig {
+        allow_insecure: local, allow_private_ips: local,
+        connect_timeout_ms: f.options.connect_timeout_ms,
+        client: http.WsClientConfig { max_frame_bytes: f.options.max_frame_bytes, max_message_bytes: f.options.max_frame_bytes },
+    }
+    let made = try http.WsConn.connect(f.url, [("User-Agent", USER_AGENT)], .None, config)
+    match move made {
+        .Err(e) => return hang_up(mut f, .ConnectFailed, "$e"),
+        .Ok(c) => put_back(mut f, move c),
+    }
+    if send(mut f, subscribe_text(f.session.tokens)) is .Some(why) { return hang_up(mut f, .TransportError, why) }
+    f.session.open(generation)
+    f.link.subscribed(f.now_us())
+    .Opened { generation }
+}
+
+/// Stores the connection. The slot is always empty here; the compiler still wants a plan for a
+/// connection it might hold, and closing it is the only one that cannot leak a socket.
+priv fn put_back(mut f: Feed, move c: http.WsConn) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
+    match move std.mem.replace(mut f.conn, .Some(move c)) {
+        .Some(old) => http.WsConn.abort(move old),
+        .None => (),
+    }
+}
+
+/// Sends one text frame; the reason when it could not.
+priv fn send(mut f: Feed, text: str) -> Option<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let by = deadline(f, f.now_us() + 5_000_000)
+    // A linear connection cannot be changed through its `Option`: take it out, use it, put it back.
+    let .Some(c) = std.mem.replace(mut f.conn, .None) else { return .Some("not connected") }
+    let sent = try c.send_text(text, by)
+    put_back(mut f, move c)
+    match sent { .Ok(_) => .None, .Err(e) => .Some("$e") }
+}
+
+priv enum Received { Text(str), Nothing, Closed(str), Broken(str) }
+
+priv fn receive(mut f: Feed, until_us: u64) -> Received
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let by = deadline(f, until_us)
+    let .Some(c) = std.mem.replace(mut f.conn, .None) else { return .Broken("not connected") }
+    let event = try c.next_event(by)
+    put_back(mut f, move c)
+    match event {
+        .Ok(.Some(http.WsEvent.Message(http.WsMessage.Text(t)))) => .Text(t.clone()),
+        .Ok(.Some(http.WsEvent.Closed(why))) => .Closed("$why"),
+        // Control frames and binary messages carry nothing on this channel.
+        .Ok(.Some(_)) => .Nothing,
+        .Ok(.None) => .Closed("connection closed"),
+        .Err(http.WsConnError.Transport(http.FetchError.Timeout {})) => .Nothing,
+        .Err(e) => .Broken("$e"),
+    }
+}
+
+priv fn deliver(mut f: Feed, move payload: str) -> Notice needs { std.sys.Clock } {
+    let now = f.now_us()
+    let done = try f.session.apply(payload, f.link.generation, now)
+    f.link.received(now, f.session.is_live())
+    match done {
+        .Ok(applied) => .Frame { payload, applied, refused: .None },
+        .Err(e) => .Frame { payload, applied: polyblood.Applied {}, refused: .Some("$e") },
+    }
+}
+
+/// Asks for a fresh snapshot of the token at `at`: upstream rebuilds one book when its token is
+/// unsubscribed and subscribed again. [[Feed.next]] does this itself when a book loses its place.
+pub fn Feed.resync(mut f: Feed, at: u64) -> Notice
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let token = f.session.tokens[at].token.clone()
+    for operation in ["unsubscribe", "subscribe"] {
+        if send(mut f, operation_text(token, operation)) is .Some(why) { return hang_up(mut f, .TransportError, why) }
+    }
+    f.session.await_snapshot(at)
+    .Resync { token: at }
+}
+
+/// Only spreads retries, so a failed read may fall back to no spread.
+priv fn random_u64() -> u64 needs { std.sys.Random } {
+    let b = std.sys.Random.bytes(8) catch { _ => return 0 }
+    let x: u64 = 0
+    for v in b { x = (x << 8) | v.to_u64() }
+    x
+}
+
+priv fn hang_up(mut f: Feed, reason: polyblood.DropReason, detail: str) -> Notice
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    let old = std.mem.replace(mut f.conn, .None)
+    match move old {
+        .Some(c) => http.WsConn.abort(move c),
+        .None => (),
+    }
+    f.session.disconnect()
+    f.link.dropped(reason, f.now_us(), random_u64())
+    .Dropped { generation: f.link.generation, reason, detail: detail.clone() }
+}

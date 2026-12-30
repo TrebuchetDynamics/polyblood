@@ -1,0 +1,306 @@
+/// Public REST calls. Each function sends one request through whatever `http.Client` the caller
+/// provides, so retries, stubs and transports are the caller's choice.
+namespace polyblood_net
+
+pub const VERSION: str = "0.1.0"
+pub const USER_AGENT: str = "polyblood/0.1.0 (+https://github.com/TrebuchetDynamics/polyblood)"
+
+/// Where requests go. The defaults are the public production hosts.
+@derive(Eq, Show)
+pub struct Endpoints {
+    pub gamma: str = "https://gamma-api.polymarket.com",
+    pub clob: str = "https://clob.polymarket.com",
+    pub data: str = "https://data-api.polymarket.com",
+    pub stream: str = "wss://ws-subscriptions-clob.polymarket.com/ws/market",
+}
+
+/// Whether `url` names this machine over cleartext, as a test server does. Only then may a
+/// connection skip TLS; every other address keeps full certificate checks.
+pub fn is_loopback(url: str) -> bool {
+    for p in ["http://127.0.0.1:", "http://127.0.0.1/", "ws://127.0.0.1:", "ws://127.0.0.1/"] { if url.starts_with(p) { return true } }
+    false
+}
+
+/// The transport policy these endpoints need: strict, unless every REST host is this machine.
+pub fn Endpoints.fetch_config(e: Endpoints) -> http.ClientFetchConfig {
+    let local = is_loopback(e.gamma) && is_loopback(e.clob) && is_loopback(e.data)
+    http.ClientFetchConfig { allow_http: local, allow_private_ips: local }
+}
+
+/// Limits for one request.
+@derive(Copy, Eq, Show)
+pub struct Limits {
+    pub timeout_ms: u64 = 15_000,
+    pub max_response_bytes: u64 = 16_777_216,
+}
+
+pub struct Config { pub endpoints: Endpoints = Endpoints {}, pub limits: Limits = Limits {} }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The service answered that there is no such thing.
+    NotFound,
+    RateLimited,
+    /// Any other unsuccessful status.
+    Status { code: u16 },
+    Timeout,
+    Dns { detail: str },
+    Tls { detail: str },
+    Connect { detail: str },
+    Cancelled,
+    TooLarge { max: u64 },
+    /// A body that is not what this endpoint documents.
+    Protocol { detail: str },
+    InvalidArgument { detail: str },
+}
+
+/// Whether trying again later could help.
+pub fn Error.is_retryable(e: Error) -> bool {
+    match e {
+        .RateLimited | .Timeout | .Dns | .Connect => true,
+        .Status { code } => code >= 500,
+        _ => false,
+    }
+}
+
+/// Retries for GET requests: three attempts, exponential backoff with full jitter from 250 ms,
+/// `Retry-After` honoured up to thirty seconds. Pass it to `http.Client.Retry`.
+pub fn default_retry(seed: u64) -> http.RetryConfig {
+    http.RetryConfig.backoff(http.BackoffOptions { attempts: 3, base_ms: 250, max_delay_ms: 5_000, max_retry_after_ms: 30_000, seed })
+}
+
+priv fn classify(e: http.ClientError) -> Error {
+    match e {
+        http.ClientError.Request { kind, .. } => match kind {
+            http.RequestError.Timeout { .. } => .Timeout,
+            http.RequestError.Dns { detail, .. } => .Dns { detail: detail.clone() },
+            http.RequestError.Tls { detail, .. } => .Tls { detail: detail.clone() },
+            http.RequestError.Cancelled => .Cancelled,
+            http.RequestError.InvalidUrl { detail } => .InvalidArgument { detail: detail.clone() },
+            other => .Connect { detail: "$other" },
+        },
+        http.ClientError.Response { status, kind, .. } => match kind {
+            http.ResponseError.Status => of_status(status),
+            http.ResponseError.BodyTooLarge { max, .. } => .TooLarge { max },
+            http.ResponseError.Decode { detail } | http.ResponseError.Malformed { detail } => .Protocol { detail: detail.clone() },
+        },
+    }
+}
+
+priv fn of_status(code: u16) -> Error {
+    match code { 404 => .NotFound, 429 => .RateLimited, 400 | 422 => .InvalidArgument { detail: "upstream refused the request (HTTP $code)" }, _ => .Status { code } }
+}
+
+priv fn get(c: Config, url: str) -> http.ClientResponse needs { http.Client } fails { Error } {
+    let base = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: c.limits.timeout_ms })
+        .with_max_response_bytes(c.limits.max_response_bytes)
+    let req = base.with_header("User-Agent", USER_AGENT) catch { _ => fail .InvalidArgument { detail: "user agent" } }
+    let resp = http.Client.execute(req) catch { e => fail classify(e) }
+    if !resp.is_ok() { fail of_status(resp.status) }
+    resp
+}
+
+priv fn protocol(e: polyblood.MarketError) -> Error { .Protocol { detail: "$e" } }
+
+/// Builds a query string, encoding every value.
+priv struct Url { text: str, any: bool }
+
+priv fn Url.at(base: str, path: str) -> Url { Url { text: "$base$path", any: false } }
+
+priv fn Url.with(mut u: Url, key: str, value: str) {
+    u.text.push(if u.any { "&" } else { "?" })
+    u.any = true
+    u.text.push(key)
+    u.text.push("=")
+    std.url.encode_component(mut u.text, value)
+}
+
+/// Token ids are decimal digits; anything else is refused before it reaches a URL.
+pub fn check_token(token: str) fails { Error } {
+    if token.is_empty() || token.len() > 80 { fail .InvalidArgument { detail: "a token id is 1 to 80 digits" } }
+    for b in std.bytes.of_str(token) {
+        if b < '0' || b > '9' { fail .InvalidArgument { detail: "a token id holds only digits" } }
+    }
+}
+
+/// Events whose markets match `query`, best match first.
+pub fn search(c: Config, query: str, limit: u64, page: u64 = 1) -> polyblood.EventPage needs { http.Client } fails { Error } {
+    let u = Url.at(c.endpoints.gamma, "/public-search")
+    u.with("q", query)
+    u.with("limit_per_type", "$limit")
+    u.with("page", "$page")
+    u.with("events_status", "active")
+    let body = get(c, u.text)?
+    polyblood.EventPage.decode(body.bytes()) catch { e => fail protocol(e) }
+}
+
+/// Which markets or events to list.
+pub struct ListOptions {
+    pub limit: u64 = 20,
+    /// `.None` lists both open and closed.
+    pub closed: Option<bool> = .None,
+    /// A Gamma field such as `volume24hr`, `liquidity` or `endDate`; descending.
+    pub order: Option<str> = .None,
+    pub ascending: bool = false,
+    pub tag_id: Option<u64> = .None,
+    /// `next_cursor` of the previous page.
+    pub after: Option<str> = .None,
+}
+
+priv fn list_url(c: Config, path: str, o: ListOptions) -> str {
+    let u = Url.at(c.endpoints.gamma, path)
+    u.with("limit", "${o.limit}")
+    if o.closed is .Some(x) { u.with("closed", "$x") }
+    if o.order is .Some(x) {
+        u.with("order", x)
+        u.with("ascending", "${o.ascending}")
+    }
+    if o.tag_id is .Some(x) { u.with("tag_id", "$x") }
+    if o.after is .Some(x) { u.with("after_cursor", x) }
+    u.text
+}
+
+/// One page of markets. More exist while `next_cursor` is present.
+pub fn markets(c: Config, o: ListOptions) -> polyblood.MarketPage needs { http.Client } fails { Error } {
+    let body = get(c, list_url(c, "/markets/keyset", o))?
+    polyblood.MarketPage.decode(body.bytes()) catch { e => fail protocol(e) }
+}
+
+/// One page of events. More exist while `next_cursor` is present.
+pub fn events(c: Config, o: ListOptions) -> polyblood.EventPage needs { http.Client } fails { Error } {
+    let body = get(c, list_url(c, "/events/keyset", o))?
+    polyblood.EventPage.decode(body.bytes()) catch { e => fail protocol(e) }
+}
+
+priv fn is_number(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in std.bytes.of_str(s) { if b < '0' || b > '9' { return false } }
+    true
+}
+
+priv fn by_id_or_slug(c: Config, what: str, key: str) -> str fails { Error } {
+    if key.is_empty() { fail .InvalidArgument { detail: "an id or slug is required" } }
+    let u = "${c.endpoints.gamma}/$what/"
+    if !is_number(key) { u.push("slug/") }
+    std.url.encode_component(mut u, key)
+    u
+}
+
+/// A market by numeric id or by slug.
+pub fn market(c: Config, key: str) -> polyblood.Market needs { http.Client } fails { Error } {
+    let body = get(c, by_id_or_slug(c, "markets", key)?)?
+    polyblood.Market.decode(body.bytes()) catch { e => fail protocol(e) }
+}
+
+/// An event by numeric id or by slug.
+pub fn event(c: Config, key: str) -> polyblood.MarketGroup needs { http.Client } fails { Error } {
+    let body = get(c, by_id_or_slug(c, "events", key)?)?
+    polyblood.MarketGroup.decode(body.bytes()) catch { e => fail protocol(e) }
+}
+
+/// The market an outcome token belongs to.
+pub fn market_of_token(c: Config, token: str) -> polyblood.Market needs { http.Client } fails { Error } {
+    check_token(token)?
+    // Gamma hides closed markets from this filter unless asked for them.
+    for closed in ["false", "true"] {
+        let u = Url.at(c.endpoints.gamma, "/markets")
+        u.with("clob_token_ids", token)
+        u.with("closed", closed)
+        let body = get(c, u.text)?
+        let page = polyblood.MarketPage.decode(body.bytes()) catch { e => fail protocol(e) }
+        for m in page.markets { if m.outcome_of(token) is .Some(_) { return m.clone() } }
+    }
+    fail .NotFound
+}
+
+/// The current book of one token, as a session holding one live snapshot.
+pub fn book(c: Config, token: str) -> polyblood.Session needs { http.Client } fails { Error } {
+    check_token(token)?
+    let body = get(c, "${c.endpoints.clob}/book?token_id=$token")?
+    let s = polyblood.Session.new([token.clone()])
+    s.open(1)
+    let _ = s.apply(body.bytes(), 1, 0) catch { e => fail .Protocol { detail: "$e" } }
+    if !s.is_live() { fail .Protocol { detail: "the book snapshot was unusable: ${s.tokens[0].sync}" } }
+    s
+}
+
+/// One point of a price series. `price` is upstream's own decimal text.
+@derive(Eq, Show, std.Json)
+pub struct PricePoint { pub timestamp: u64, pub price: str }
+
+pub struct History { pub points: Vec<PricePoint>, pub next_cursor: Option<str> }
+
+/// One page of a token's price history, oldest first. `interval` is upstream's window, such as
+/// `1h`, `1d` or `max`.
+pub fn history(c: Config, token: str, interval: str, bucket_seconds: Option<u64>, limit: u64, after: Option<str> = .None) -> History
+    needs { http.Client } fails { Error } {
+    check_token(token)?
+    let u = Url.at(c.endpoints.data, "/v2/prices-history")
+    u.with("token_id", token)
+    u.with("interval", interval)
+    if bucket_seconds is .Some(x) { u.with("bucket_seconds", "$x") }
+    u.with("limit", "$limit")
+    if after is .Some(x) { u.with("cursor", x) }
+    let body = get(c, u.text)?
+    read_history(body.bytes()) catch { std.json.Bad { at, .. } => fail .Protocol { detail: "price history, byte $at" } }
+}
+
+priv fn number_text(c: std.json.Cursor) -> str fails { std.json.Bad } {
+    if c.kind()? is .Str { c.as_str()? } else { std.text.from_utf8_lossy(c.raw()?) }
+}
+
+priv fn cursor_after(root: std.json.Cursor) -> Option<str> fails { std.json.Bad } {
+    let .Some(p) = root.opt_field("pagination")? else { return .None }
+    if p.opt_bool("has_more")? != .Some(true) { return .None }
+    p.opt_str("next_cursor")?
+}
+
+priv fn read_history(json: [u8]) -> History fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let out: Vec<PricePoint> = []
+    let it = root.field("data")?
+    while it.next_elem()? is .Some(p) {
+        out.push(PricePoint { timestamp: p.field("timestamp")?.as_u64()?, price: number_text(p.field("price")?)? })
+    }
+    History { points: out, next_cursor: cursor_after(root)? }
+}
+
+/// A public trade. Who traded is left out on purpose; the transaction hash identifies it.
+@derive(Eq, Show, std.Json)
+pub struct TradeRow {
+    pub timestamp: u64,
+    pub token_id: str,
+    pub outcome: Option<str>,
+    pub side: str,
+    pub price: str,
+    pub shares: str,
+    pub transaction_hash: Option<str>,
+}
+
+pub struct Trades { pub trades: Vec<TradeRow>, pub next_cursor: Option<str> }
+
+/// One page of a market's public trades, newest first.
+pub fn trades(c: Config, condition_id: str, limit: u64, after: Option<str> = .None) -> Trades needs { http.Client } fails { Error } {
+    let u = Url.at(c.endpoints.data, "/v2/trades")
+    u.with("condition", condition_id)
+    u.with("limit", "$limit")
+    if after is .Some(x) { u.with("cursor", x) }
+    let body = get(c, u.text)?
+    read_trades(body.bytes()) catch { std.json.Bad { at, .. } => fail .Protocol { detail: "trades, byte $at" } }
+}
+
+priv fn read_trades(json: [u8]) -> Trades fails { std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let out: Vec<TradeRow> = []
+    let it = root.field("data")?
+    while it.next_elem()? is .Some(t) {
+        out.push(TradeRow {
+            timestamp: t.field("timestamp")?.as_u64()?, token_id: number_text(t.field("token_id")?)?,
+            outcome: t.opt_str("outcome")?, side: t.field("side")?.as_str()?,
+            price: number_text(t.field("price")?)?, shares: number_text(t.field("size")?)?,
+            transaction_hash: t.opt_str("transaction_hash")?,
+        })
+    }
+    Trades { trades: out, next_cursor: cursor_after(root)? }
+}

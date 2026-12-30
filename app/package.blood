@@ -1,0 +1,16 @@
+/// `polyblood_cli`: the `polyblood` executable. It parses arguments, chooses real services and
+/// prints; every market rule lives in `polyblood`.
+Package {
+    name: "polyblood_cli"
+    version: "0.1.0"
+    entry: "polyblood_cli.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "polyblood" }
+        Dep { name: "polyblood_net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+}

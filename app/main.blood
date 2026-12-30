@@ -1,0 +1,136 @@
+/// `polyblood`: the one place that chooses real services.
+namespace polyblood_cli
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let cmd = try { cli.try_parse_env_as<Command>("polyblood", polyblood_net.VERSION)? } catch { u => return cli.report(u) }
+    let json = wants_json(cmd)
+    // C enters here and nowhere else: AWS-LC for TLS, and the terminal's raw mode.
+    let done = provide { http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } { try run(cmd) }
+    match done {
+        .Ok(code) => code,
+        .Err(f) => {
+            // JSON readers find the failure on stdout; people find it on stderr.
+            if json {
+                std.sys.Stdio.write_out("${f.to_json()}\n") catch { _ => return EXIT_FILE }
+            } else {
+                std.sys.Stdio.eprintln("polyblood: ${printable(f.message)}")
+            }
+            f.exit
+        }
+    }
+}
+
+priv fn run(cmd: Command) -> u8
+    needs { std.sys.Host, tls.Tls, http.HostLookup, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Failure } {
+    match cmd {
+        .Capabilities(a) => { print_capabilities(a.json)?; EXIT_OK }
+        .Schema(a) => { print_schema(a)?; EXIT_OK }
+        .Version(a) => {
+            let v = polyblood_net.VERSION
+            file(try std.sys.Stdio.write_out(if a.json { "{\"schema\":\"$SCHEMA\",\"kind\":\"version\",\"version\":\"$v\"}\n" } else { "polyblood $v\n" }))?
+            EXIT_OK
+        }
+        .Replay(a) => replay(a)?,
+        .Bench(a) => bench(a)?,
+        .Watch(a) => watch(a)?,
+        .Record(a) => {
+            let plan = LivePlan {
+                tokens: a.tokens.clone(), show: .Nothing, depth: 1, seconds: a.seconds, refresh: 1, max_attempts: 0,
+                record: .Some(a.output.clone()), record_json: a.json,
+            }
+            live_exit(follow(plan, [])?, a.json)?
+        }
+        _ => {
+            let seed = std.sys.Clock.now()
+            provide { http.ClientFetch(endpoints().fetch_config()), http.Client.Retry(polyblood_net.default_retry(seed)) } {
+                match cmd { .Doctor(a) => doctor(a)?, other => { query(other)?; EXIT_OK } }
+            }
+        }
+    }
+}
+
+priv fn watch(a: WatchArgs) -> u8
+    needs { std.sys.Host, tls.Tls, http.HostLookup, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Failure } {
+    let show: Display = if a.json { .Json } else if a.plain || !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) { .Lines } else { .Screen }
+    let titles: Vec<str> = []
+    for t in a.tokens { titles.push(short_token(t)) }
+    if show is .Screen {
+        // Names are a courtesy; the feed works without them.
+        let c = polyblood_net.Config { endpoints: endpoints(), limits: polyblood_net.Limits { timeout_ms: 4_000 } }
+        provide { http.ClientFetch(endpoints().fetch_config()) } {
+            for i in 0..a.tokens.len() {
+                match try polyblood_net.market_of_token(c, a.tokens[i]) {
+                    .Ok(m) => if m.outcome_of(a.tokens[i]) is .Some(o) { titles[i] = "${m.question} / ${o.label}" },
+                    .Err(_) => (),
+                }
+            }
+        }
+    }
+    let plan = LivePlan {
+        tokens: a.tokens.clone(), show, depth: a.depth, seconds: a.seconds, refresh: a.refresh, max_attempts: a.max_attempts,
+        record: a.record.clone(), record_json: false,
+    }
+    live_exit(follow(plan, titles)?, false)?
+}
+
+/// Reports a finished recording and picks the exit code.
+priv fn live_exit(r: LiveResult, json: bool) -> u8 needs { std.sys.Stdio } fails { Failure } {
+    if r.recording is .Some(v) {
+        if json { file(try std.sys.Stdio.write_out("${std.json.encode(v)}\n"))? } else { std.sys.Stdio.eprintln(recording_text(v)) }
+    }
+    match r.ending {
+        .Finished => EXIT_OK,
+        .Interrupted => EXIT_INTERRUPTED,
+        .GaveUp => fail Failure { code: "CONNECT", message: "The stream could not be reached within the allowed attempts.", retryable: true, exit: EXIT_NETWORK },
+    }
+}
+
+priv fn wants_json(cmd: Command) -> bool {
+    match cmd {
+        .Search(a) => a.common.json,
+        .Markets(.List(a)) | .Events(.List(a)) => a.common.json,
+        .Markets(.Show(a)) | .Events(.Show(a)) | .Resolve(a) => a.common.json,
+        .Book(a) => a.common.json,
+        .Quote(a) | .Spread(a) => a.common.json,
+        .Liquidity(a) => a.common.json,
+        .Estimate(.Buy(a)) | .Estimate(.Sell(a)) => a.common.json,
+        .History(a) => a.common.json,
+        .Trades(a) => a.common.json,
+        .Watch(a) => a.json,
+        .Record(a) => a.json,
+        .Replay(a) => a.json,
+        .Bench(a) => a.json,
+        .Doctor(a) => a.json,
+        .Capabilities(a) | .Version(a) => a.json,
+        .Schema(.List(a)) => a.json,
+        .Schema(.Show(_)) => true,
+    }
+}
+
+priv fn print_capabilities(json: bool) needs { std.sys.Stdio } fails { Failure } {
+    let c = capabilities()
+    if json { file(try std.sys.Stdio.write_out("${std.json.encode(c)}\n"))?; return }
+    let out = "polyblood ${c.version}: read only\n"
+    for x in c.capabilities { out.push("  ${left(x.command, 16)} ${left(x.service, 20)} ${x.transport}\n") }
+    out.push("not supported: ${std.text.join(c.not_supported, ", ")}\n")
+    file(try std.sys.Stdio.write_out(out))?
+}
+
+priv fn print_schema(cmd: SchemaCommand) needs { std.sys.Stdio } fails { Failure } {
+    match cmd {
+        .List(a) => {
+            let out = ""
+            if a.json {
+                for (kind, _, _) in schemas() { out.push(if out.is_empty() { "\"$kind\"" } else { ",\"$kind\"" }) }
+                out = "{\"schema\":\"$SCHEMA\",\"kind\":\"schemas\",\"names\":[$out]}\n"
+            } else {
+                for (kind, about, _) in schemas() { out.push("${left(kind, 14)} $about\n") }
+            }
+            file(try std.sys.Stdio.write_out(out))?
+        }
+        .Show(a) => {
+            let .Some(text) = json_schema(a.name) else { fail Failure.usage("No schema is named ${a.name}. See: polyblood schema list") }
+            file(try std.sys.Stdio.write_out("$text\n"))?
+        }
+    }
+}

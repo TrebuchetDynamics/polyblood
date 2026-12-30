@@ -3,6 +3,10 @@
 /// `core` holds every rule about market data and may touch no host service at all.
 /// `net` reaches the public endpoints. `app` is the command line.
 Workspace {
-    members: ["core"]
+    members: ["core", "net", "app"]
     toolchain: "0.0.28"
+    grants: [
+        Grant { via: ["http", "schedule"], source: .Blood, caps: [.Clock] }
+        Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
+    ]
 }

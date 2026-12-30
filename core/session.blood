@@ -114,6 +114,12 @@ pub fn Session.open(mut s: Session, generation: u64) {
     }
 }
 
+/// The connection ended. The last known levels stay readable, but no book counts as current
+/// until the next connection delivers its snapshot.
+pub fn Session.disconnect(mut s: Session) {
+    for t in mut s.tokens { if !(t.sync is .Resolved) { t.sync = .Awaiting } }
+}
+
 /// Position of `token` in [[Session.tokens]].
 pub fn Session.find(s: Session, token: [u8]) -> Option<u64> {
     for i in 0..s.tokens.len() {

@@ -1,0 +1,85 @@
+/// Writes a capture beside a live feed.
+namespace polyblood_cli
+
+pub linear struct Recorder {
+    priv fd: std.os.Fd,
+    priv lines: polyblood.CaptureWriter,
+    /// The generation of the last `open` line; failed connection attempts are not recorded.
+    priv open: u64,
+    priv path: str,
+    pub frames: u64,
+    pub bytes: u64,
+}
+
+@derive(std.Json)
+pub struct RecordingView {
+    pub schema: str, pub kind: str, pub file: str,
+    pub records: u64, pub frames: u64, pub bytes: u64, pub elapsed_ms: u64, pub drops: u64, pub resyncs: u64,
+}
+
+/// Creates `path`, which must not exist yet, and writes the header.
+pub fn Recorder.create(path: str, source: str, tokens: Vec<str>) -> Recorder needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let fd = open_file(path, .CreateNew)?
+    let r = Recorder { fd, lines: polyblood.CaptureWriter.new(), open: 0, path: path.clone(), frames: 0, bytes: 0 }
+    let started = std.time.format_rfc3339(std.sys.Clock.wall())
+    match try r.write(polyblood.CaptureWriter.header(polyblood_net.VERSION, started, source, tokens)) {
+        .Ok(_) => r,
+        .Err(e) => { r.abandon(); fail e.clone() }
+    }
+}
+
+priv fn Recorder.write(mut r: Recorder, line: str) needs { std.sys.Fs } fails { Failure } {
+    file(try std.sys.Fs.write_all(r.fd, line))?
+    r.bytes += line.len()
+}
+
+/// Records one feed event. `now_us` is the time the session used for it.
+pub fn Recorder.note(mut r: Recorder, n: polyblood_net.Notice, now_us: u64) needs { std.sys.Fs } fails { Failure } {
+    match n {
+        .Opened { generation } => {
+            r.open = generation
+            let line = r.lines.open(generation, now_us)
+            r.write(line)?
+        }
+        .Frame { payload, .. } => {
+            let line = r.lines.frame(r.open, now_us, payload)
+            r.write(line)?
+            r.frames += 1
+        }
+        .Resync { token } => {
+            let line = r.lines.resync(r.open, now_us, token)
+            r.write(line)?
+        }
+        .Dropped { generation, reason, .. } => {
+            if generation == r.open {
+                let line = r.lines.drop(generation, now_us, "$reason")
+                r.write(line)?
+            }
+        }
+        .Idle | .Stopped => (),
+    }
+}
+
+/// Seals every book, syncs the file to disk and closes it.
+pub fn Recorder.finish(move r: Recorder, now_us: u64, s: polyblood.Session) -> RecordingView needs { std.sys.Fs } fails { Failure } {
+    let line = r.lines.end(now_us, s)
+    let wrote = try r.write(line)
+    let Recorder { fd, lines, open, path, frames, bytes } = move r
+    let synced = try std.sys.Fs.sync(fd, .Ordered)
+    let closed = try std.sys.Fs.close(move fd)
+    match wrote { .Ok(_) => (), .Err(e) => fail e.clone() }
+    file(synced)?
+    file(closed)?
+    let resyncs: u64 = 0
+    for t in s.tokens { resyncs += t.stats.resyncs }
+    RecordingView {
+        schema: SCHEMA.clone(), kind: "recording", file: path, records: lines.records(), frames, bytes,
+        elapsed_ms: now_us / 1000, drops: open - 1, resyncs,
+    }
+}
+
+/// Closes the file without sealing it, after a failure that is already being reported.
+pub fn Recorder.abandon(move r: Recorder) needs { std.sys.Fs } {
+    let Recorder { fd, lines: _, open: _, path: _, frames: _, bytes: _ } = move r
+    std.sys.close_quiet(move fd)
+}

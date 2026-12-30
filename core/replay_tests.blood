@@ -28,6 +28,7 @@ priv fn capture() -> Vec<str> {
     out.push(w.frame(1, 21, snap(9)))
     let _ = try s.apply(snap(9), 1, 21)
     out.push(w.drop(1, 30, "RemoteClosed"))
+    s.disconnect()
     s.open(2)
     out.push(w.open(2, 40))
     out.push(w.frame(2, 41, snap(2)))
@@ -89,4 +90,20 @@ test "nothing may follow the end line" {
     let lines = capture()
     lines.push("{\"kind\":\"drop\",\"record\":14,\"generation\":2,\"elapsed_us\":60}")
     assert fault_of(lines) == .Some(.AfterEnd)
+}
+
+test "a capture that ends while disconnected seals its books as not live" {
+    let tokens: Vec<str> = [T.clone()]
+    let s = polyblood.Session.new(tokens)
+    let w = polyblood.CaptureWriter.new()
+    let lines: Vec<str> = [polyblood.CaptureWriter.header("test", "2026-01-01T00:00:00Z", "synthetic", tokens)]
+    s.open(1)
+    lines.push(w.open(1, 0))
+    lines.push(w.frame(1, 1, snap(5)))
+    let _ = s.apply(snap(5), 1, 1)?
+    s.disconnect()
+    lines.push(w.drop(1, 2, "RemoteClosed"))
+    lines.push(w.end(3, s))
+    let r = play(lines)?
+    assert !r.session.is_live() && r.session.tokens[0].book.count(.Bid) == 1
 }
