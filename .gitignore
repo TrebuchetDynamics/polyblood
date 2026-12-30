@@ -1,0 +1,8 @@
+/.toolchain/
+/.worktrees/
+/build/
+/target/
+.blood/
+.b2-link-*/
+*.polyblood.ndjson
+!/fixtures/**

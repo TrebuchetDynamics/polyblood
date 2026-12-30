@@ -1,0 +1,86 @@
+namespace polyblood.link_tests
+
+priv const S: u64 = 1_000_000
+
+priv fn connected() -> polyblood.Link {
+    let l = polyblood.Link.new(polyblood.LinkConfig {})
+    let _ = l.connecting()
+    l.subscribed(0)
+    l
+}
+
+test "a new link connects at once and numbers its connections" {
+    let l = polyblood.Link.new(polyblood.LinkConfig {})
+    assert l.poll(0) == .Connect
+    assert l.connecting() == 1
+    assert l.state == .Connecting
+}
+
+test "a ping is due every ten seconds and silence after one kills the connection" {
+    let l = connected()
+    l.received(1 * S, true)
+    assert l.state == .Live
+    assert l.poll(9 * S) == .Wait { until_us: 10 * S }
+    assert l.poll(10 * S) == .SendPing
+    l.pinged(10 * S)
+    l.pinged(20 * S)
+    assert l.poll(25 * S) == .Wait { until_us: 30 * S }
+    assert l.poll(26 * S) == .Drop { reason: .HeartbeatTimeout }
+    l.received(26 * S, true)
+    assert l.poll(26 * S) == .Wait { until_us: 30 * S }
+}
+
+test "a quiet but answered connection stays live forever" {
+    let l = connected()
+    l.received(1 * S, true)
+    for i in 1..500u64 {
+        l.pinged(i * 10 * S)
+        l.received(i * 10 * S + 1000, true)
+        assert !(l.poll(i * 10 * S + 2000) is .Drop { .. })
+    }
+}
+
+test "a missing snapshot times out at first and again after losing sync" {
+    let l = connected()
+    l.received(1 * S, false)
+    assert l.state == .Synchronizing
+    l.pinged(10 * S)
+    assert l.poll(15 * S) == .Drop { reason: .SnapshotTimeout }
+    l.received(14 * S, true)
+    l.received(100 * S, false)
+    assert l.state == .Recovering
+    l.pinged(110 * S)
+    assert l.poll(114 * S) == .Wait { until_us: 115 * S }
+    assert l.poll(115 * S) == .Drop { reason: .SnapshotTimeout }
+}
+
+test "delays double to the cap, carry jitter, and reset only after a live book" {
+    let l = polyblood.Link.new(polyblood.LinkConfig {})
+    let ceiling: u64 = 250_000
+    for i in 0..12u64 {
+        let _ = l.connecting()
+        l.dropped(.ConnectFailed, 0, i * 7_919_333)
+        assert l.delay_us >= ceiling / 2 && l.delay_us <= ceiling
+        assert l.poll(l.delay_us - 1) is .Wait { .. }
+        assert l.poll(l.delay_us) == .Connect
+        ceiling = std.num.min(ceiling * 2, 30_000_000)
+    }
+    let _ = l.connecting()
+    l.subscribed(0)
+    l.received(1, true)
+    l.dropped(.RemoteClosed, 2, 0)
+    assert l.delay_us == 125_000 && l.drops == 13
+}
+
+test "an attempt limit ends in failure, and closing always stops" {
+    let l = polyblood.Link.new(polyblood.LinkConfig { max_attempts: 2 })
+    let _ = l.connecting()
+    l.dropped(.ConnectFailed, 0, 0)
+    let _ = l.connecting()
+    l.dropped(.ConnectFailed, 0, 0)
+    assert l.state == .Failed && l.poll(0) == .Stop
+    let c = connected()
+    c.close()
+    c.dropped(.RemoteClosed, 1, 1)
+    assert c.poll(1) == .Stop
+}

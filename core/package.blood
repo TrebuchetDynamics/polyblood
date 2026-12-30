@@ -1,0 +1,8 @@
+/// `polyblood`: exact order books, sequencing, fills, capture and replay for Polymarket data.
+/// `caps: []` is deliberate: the compiler refuses any clock, socket, file or random read here,
+/// which is what makes replay deterministic by construction.
+Package {
+    name: "polyblood"
+    version: "0.1.0"
+    caps: []
+}

@@ -1,0 +1,75 @@
+namespace polyblood.num_tests
+
+priv fn micro(text: str) -> Result<u64, polyblood.NumError> { try polyblood.parse_micro(text) }
+
+test "decimal text parses to exact millionths" {
+    assert micro("0") == .Ok(0)
+    assert micro("0.0") == .Ok(0)
+    assert micro("0.000001") == .Ok(1)
+    assert micro("0.01") == .Ok(10_000)
+    assert micro("0.1") == .Ok(100_000)
+    assert micro("0.10") == .Ok(100_000)
+    assert micro("0.99") == .Ok(990_000)
+    assert micro("1") == .Ok(1_000_000)
+    assert micro("609477.051") == .Ok(609_477_051_000)
+    assert micro(".48") == .Ok(480_000)
+    assert micro("007.5") == .Ok(7_500_000)
+    assert micro("0.1000000000") == .Ok(100_000)
+}
+
+test "text that is not a plain decimal is refused with a reason" {
+    assert micro("") == .Err(.Empty)
+    for bad in [".", "1.", "-1", "+1", " 1", "1 ", "1e3", "1.2.3", "NaN", "inf", "1,000", "0x1", "１"] {
+        assert micro(bad) == .Err(.Malformed)
+    }
+    assert micro("0.0000001") == .Err(.Precision)
+    assert micro("99999999999999999999") == .Err(.Overflow)
+    assert micro("18446744073709.551615") == .Err(.Overflow)
+    assert micro("18446744073708.999999") == .Ok(18_446_744_073_708_999_999)
+}
+
+test "bytes that are not UTF-8 are refused" {
+    assert (try polyblood.parse_micro([0xffu8, 0xfeu8])) == .Err(.Malformed)
+}
+
+test "a price above one and a share count above the cap are out of range" {
+    assert (try polyblood.Price.parse("1.000001")) == .Err(.OutOfRange)
+    assert (try polyblood.Shares.parse("1000000000000.000001")) == .Err(.OutOfRange)
+    assert polyblood.Shares.parse("1000000000000")?.micro() == polyblood.MAX_SHARES_MICRO
+}
+
+test "money is exact where a six decimal product would round" {
+    let m = polyblood.Money.of(polyblood.Price.parse("0.333333")?, polyblood.Shares.parse("0.333333")?)
+    assert m.to_text() == "0.111110888889"
+    let big = polyblood.Money.of(polyblood.Price.ONE, polyblood.Shares.from_micro(polyblood.MAX_SHARES_MICRO)?)
+    assert big.to_text() == "1000000000000"
+}
+
+test "division rounds half up at the sixth decimal" {
+    let gross = polyblood.Money.parse("18.5")?
+    assert gross.per_share(polyblood.Shares.parse("45")?)?.to_text() == "0.411111"
+    assert polyblood.mul_div_half_up(1, 1, 2)? == 1
+    assert polyblood.mul_div_half_up(1, 1, 3)? == 0
+    assert (try polyblood.mul_div_half_up(1, 1, 0)) == .Err(.OutOfRange)
+    assert (try polyblood.mul_div_half_up(std.u64.MAX, std.u64.MAX, 1)) == .Err(.Overflow)
+}
+
+test "money arithmetic fails instead of wrapping" {
+    let one = polyblood.Money.parse("1")?
+    assert (try polyblood.Money.ZERO.minus(one)) == .Err(.OutOfRange)
+    assert one.plus(one)?.minus(one)? == one
+    assert polyblood.Money.ZERO < one
+}
+
+test "formatting round trips every parsed value" (seed: u64, mut random: std.Tape) {
+    let raw = random.pick(polyblood.MAX_SHARES_MICRO)
+    assert polyblood.parse_micro(polyblood.format_micro(raw))? == raw
+}
+
+test "a budget never buys more than it can pay for" (seed: u64, mut random: std.Tape) {
+    let price = polyblood.Price.from_micro(1 + random.pick(999_999))?
+    let budget = polyblood.Money.parse(polyblood.format_micro(random.pick(1_000_000_000_000)))?
+    let shares = budget.shares_at(price)?
+    assert polyblood.Money.of(price, shares) <= budget
+    assert polyblood.Money.of(price, shares.plus(polyblood.Shares.from_micro(1)?)?) > budget
+}

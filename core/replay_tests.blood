@@ -1,0 +1,92 @@
+namespace polyblood.replay_tests
+
+priv const T: str = "333333333333333333333333333333333333"
+
+priv fn snap(seq: u64) -> str {
+    "{\"event_type\":\"book\",\"asset_id\":\"$T\",\"timestamp\":\"1\",\"epoch\":\"e\",\"seq\":$seq,\"bids\":[{\"price\":\"0.4\",\"size\":\"10\"}],\"asks\":[{\"price\":\"0.6\",\"size\":\"10\"}]}"
+}
+
+priv fn change(seq: u64, size: u64) -> str {
+    "{\"event_type\":\"price_change\",\"price_changes\":[{\"asset_id\":\"$T\",\"price\":\"0.5\",\"size\":\"$size\",\"side\":\"BUY\",\"epoch\":\"e\",\"seq\":$seq}]}"
+}
+
+/// Drives a session the way the recorder does and returns the capture it wrote.
+priv fn capture() -> Vec<str> {
+    let tokens: Vec<str> = [T.clone()]
+    let s = polyblood.Session.new(tokens)
+    let w = polyblood.CaptureWriter.new()
+    let out: Vec<str> = [polyblood.CaptureWriter.header("test", "2026-01-01T00:00:00Z", "synthetic", tokens)]
+    s.open(1)
+    out.push(w.open(1, 0))
+    let frames: Vec<str> = [snap(5), change(6, 7), "PONG", "broken", change(8, 9)]
+    for i in 0..frames.len() {
+        out.push(w.frame(1, 10 + i, frames[i]))
+        let _ = try s.apply(frames[i], 1, 10 + i)
+    }
+    out.push(w.resync(1, 20, 0))
+    s.await_snapshot(0)
+    out.push(w.frame(1, 21, snap(9)))
+    let _ = try s.apply(snap(9), 1, 21)
+    out.push(w.drop(1, 30, "RemoteClosed"))
+    s.open(2)
+    out.push(w.open(2, 40))
+    out.push(w.frame(2, 41, snap(2)))
+    let _ = try s.apply(snap(2), 2, 41)
+    out.push(w.frame(2, 42, change(3, 4)))
+    let _ = try s.apply(change(3, 4), 2, 42)
+    out.push(w.end(50, s))
+    out
+}
+
+priv fn play(lines: Vec<str>) -> polyblood.Replay fails { polyblood.ReplayError } {
+    let r = polyblood.Replay.new()
+    for l in lines { let _ = r.feed(l)? }
+    r.finish()?
+    r
+}
+
+priv fn fault_of(lines: Vec<str>) -> Option<polyblood.ReplayFault> {
+    match try play(lines) { .Ok(_) => .None, .Err(e) => .Some(e.fault) }
+}
+
+test "a capture replays to the sealed books through gaps, drops and bad frames" {
+    let r = play(capture())?
+    assert r.finished && r.record == 13
+    assert r.session.is_live() && r.session.tokens[0].seq == .Some(3)
+    assert r.session.stats.invalid_frames == 1
+    assert play(capture())?.session.tokens[0].book.digest() == r.session.tokens[0].book.digest()
+}
+
+test "a capture without its last line is incomplete but its prefix still replays" {
+    let lines = capture()
+    lines.truncate(lines.len() - 1)
+    assert fault_of(lines) == .Some(.Incomplete)
+}
+
+test "tampering is found at the record where it happened" {
+    let swapped = capture()
+    swapped[4] = swapped[4].replace("\"record\":4", "\"record\":9")
+    assert fault_of(swapped) == .Some(.Discontinuity { expected: 4, got: 9 })
+    let edited = capture()
+    edited[12] = edited[12].replace("0.5", "0.51")
+    assert fault_of(edited) is .Some(.SealMismatch { .. })
+    let time = capture()
+    time[3] = time[3].replace("\"elapsed_us\":11", "\"elapsed_us\":1")
+    assert fault_of(time) == .Some(.TimeWentBack)
+    let cut = capture()
+    cut[2] = cut[2][0..40].clone()
+    assert fault_of(cut) == .Some(.BadLine)
+}
+
+test "input that is not a capture is refused at the header" {
+    assert fault_of(["hello"]) == .Some(.NotACapture)
+    assert fault_of(["{\"kind\":\"frame\"}"]) == .Some(.NotACapture)
+    let newer = "{\"kind\":\"header\",\"schema\":\"polyblood.capture.v9\"}"
+    assert fault_of([newer]) == .Some(.UnsupportedSchema { schema: "polyblood.capture.v9" })
+}
+
+test "nothing may follow the end line" {
+    let lines = capture()
+    lines.push("{\"kind\":\"drop\",\"record\":14,\"generation\":2,\"elapsed_us\":60}")
+    assert fault_of(lines) == .Some(.AfterEnd)
+}

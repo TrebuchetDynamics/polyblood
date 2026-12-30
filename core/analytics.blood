@@ -1,0 +1,78 @@
+/// Metrics over a book. A metric that needs a missing side is `.None`, never zero.
+namespace polyblood
+
+/// Everything the quote and liquidity views show.
+@derive(Copy, Eq, Show)
+pub struct Liquidity {
+    pub best_bid: Option<Level>,
+    pub best_ask: Option<Level>,
+    /// `best_ask - best_bid`; absent when a side is empty or the book is crossed.
+    pub spread: Option<Price>,
+    /// `(best_bid + best_ask) / 2`, rounded half up. A reference point, not an executable price.
+    pub midpoint: Option<Price>,
+    /// `spread / midpoint` in millionths, rounded half up.
+    pub relative_spread_micro: Option<u64>,
+    pub bid_levels: u64,
+    pub ask_levels: u64,
+    pub bid_shares: Shares,
+    pub ask_shares: Shares,
+    /// Dollars that would be paid if every bid were filled.
+    pub bid_notional: Money,
+    /// Dollars it would cost to lift every ask.
+    pub ask_notional: Money,
+    /// `(bid_shares - ask_shares) / (bid_shares + ask_shares)` in signed millionths, truncated
+    /// toward zero; absent when the book is empty.
+    pub imbalance_micro: Option<i64>,
+}
+
+/// Totals over levels within `band` of the best price on each side; the whole book when `.None`.
+pub fn Book.liquidity(b: Book, band: Option<Price> = .None) -> Liquidity fails { NumError } {
+    let best_bid = b.best(.Bid)
+    let best_ask = b.best(.Ask)
+    let (bid_shares, bid_notional) = totals(b, .Bid, band)?
+    let (ask_shares, ask_notional) = totals(b, .Ask, band)?
+    let spread: Option<Price> = .None
+    let midpoint: Option<Price> = .None
+    let relative: Option<u64> = .None
+    if best_bid is .Some(bid) {
+        if best_ask is .Some(ask) {
+            if ask.price >= bid.price {
+                let gap = ask.price.micro() - bid.price.micro()
+                let mid = (ask.price.micro() + bid.price.micro() + 1) / 2
+                spread = .Some(Price.from_micro(gap)?)
+                midpoint = .Some(Price.from_micro(mid)?)
+                relative = .Some(mul_div_half_up(gap, SCALE, mid)?)
+            }
+        }
+    }
+    Liquidity {
+        best_bid, best_ask, spread, midpoint, relative_spread_micro: relative,
+        bid_levels: b.count(.Bid), ask_levels: b.count(.Ask),
+        bid_shares, ask_shares, bid_notional, ask_notional,
+        imbalance_micro: imbalance(bid_shares, ask_shares)?,
+    }
+}
+
+priv fn totals(b: Book, side: Side, band: Option<Price>) -> (Shares, Money) fails { NumError } {
+    let shares = Shares.ZERO
+    let notional = Money.ZERO
+    let .Some(best) = b.best(side) else { return (shares, notional) }
+    for i in 0..b.count(side) {
+        let .Some(l) = b.level(side, i) else { break }
+        if band is .Some(width) {
+            let away = if side is .Bid { best.price.micro() - l.price.micro() } else { l.price.micro() - best.price.micro() }
+            if away > width.micro() { break }
+        }
+        shares = shares.plus(l.shares)?
+        notional = notional.plus(Money.of(l.price, l.shares))?
+    }
+    (shares, notional)
+}
+
+priv fn imbalance(bid: Shares, ask: Shares) -> Option<i64> fails { NumError } {
+    let total = bid.micro() + ask.micro()
+    if total == 0 { return .None }
+    let gap = std.num.max(bid.micro(), ask.micro()) - std.num.min(bid.micro(), ask.micro())
+    let (q, _) = wide_div(gap.mul_wide(SCALE), total)?
+    .Some(if bid >= ask { q.to_i64() } else { -q.to_i64() })
+}

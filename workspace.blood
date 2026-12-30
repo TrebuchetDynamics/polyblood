@@ -1,0 +1,8 @@
+/// Polyblood: an independent Polymarket market-data SDK and CLI.
+///
+/// `core` holds every rule about market data and may touch no host service at all.
+/// `net` reaches the public endpoints. `app` is the command line.
+Workspace {
+    members: ["core"]
+    toolchain: "0.0.28"
+}

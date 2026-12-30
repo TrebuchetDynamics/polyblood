@@ -1,0 +1,124 @@
+/// `polyblood.capture.v1`: one JSON object per line, holding raw frames exactly as received plus
+/// connection boundaries, and ending with a digest of every book. Replaying the frames through
+/// the same session must reproduce those digests, which is how a capture proves itself.
+namespace polyblood
+
+pub const CAPTURE_SCHEMA: str = "polyblood.capture.v1"
+
+/// What a book looked like when a capture ended.
+@derive(Eq, Show, std.Json)
+pub struct BookSeal {
+    pub token: str,
+    pub live: bool,
+    pub seq: Option<u64>,
+    pub bids: u64,
+    pub asks: u64,
+    /// [[Book.digest]] as sixteen lowercase hex digits.
+    pub digest: str,
+}
+
+/// One line of a capture. Exactly the fields its `kind` needs are present.
+@derive(Eq, Show, std.Json)
+pub struct CaptureLine {
+    pub kind: str,
+    @std.Json(omit_empty) pub schema: Option<str> = .None,
+    @std.Json(omit_empty) pub polyblood: Option<str> = .None,
+    /// UTC, RFC 3339. Informational; replay never reads it.
+    @std.Json(omit_empty) pub started_at: Option<str> = .None,
+    @std.Json(omit_empty) pub source: Option<str> = .None,
+    @std.Json(omit_empty) pub tokens: Option<Vec<str>> = .None,
+    /// Counts from one, without gaps, over every line after the header.
+    @std.Json(omit_empty) pub record: Option<u64> = .None,
+    @std.Json(omit_empty) pub generation: Option<u64> = .None,
+    /// Monotonic microseconds since the capture began.
+    @std.Json(omit_empty) pub elapsed_us: Option<u64> = .None,
+    @std.Json(omit_empty) pub payload: Option<str> = .None,
+    /// Position in `tokens` of a book being rebuilt.
+    @std.Json(omit_empty) pub token: Option<u64> = .None,
+    @std.Json(omit_empty) pub reason: Option<str> = .None,
+    @std.Json(omit_empty) pub complete: Option<bool> = .None,
+    @std.Json(omit_empty) pub books: Option<Vec<BookSeal>> = .None,
+}
+
+/// Builds capture lines and numbers them. It performs no I/O: the caller writes what it returns.
+pub struct CaptureWriter { priv next: u64 }
+
+pub fn CaptureWriter.new() -> CaptureWriter { CaptureWriter { next: 1 } }
+
+/// Lines produced after the header.
+pub fn CaptureWriter.records(w: CaptureWriter) -> u64 { w.next - 1 }
+
+priv fn CaptureWriter.stamp(mut w: CaptureWriter) -> Option<u64> {
+    let n = w.next
+    w.next += 1
+    .Some(n)
+}
+
+priv fn line_of(line: CaptureLine) -> str {
+    let out = std.json.encode(line)
+    out.push("\n")
+    out
+}
+
+pub fn CaptureWriter.header(version: str, started_at: str, source: str, tokens: Vec<str>) -> str {
+    line_of(CaptureLine {
+        kind: "header", schema: .Some(CAPTURE_SCHEMA.clone()), polyblood: .Some(version.clone()),
+        started_at: .Some(started_at.clone()), source: .Some(source.clone()), tokens: .Some(tokens.clone()),
+    })
+}
+
+/// A connection opened: books of earlier generations are void.
+pub fn CaptureWriter.open(mut w: CaptureWriter, generation: u64, elapsed_us: u64) -> str {
+    line_of(CaptureLine { kind: "open", record: w.stamp(), generation: .Some(generation), elapsed_us: .Some(elapsed_us) })
+}
+
+pub fn CaptureWriter.frame(mut w: CaptureWriter, generation: u64, elapsed_us: u64, payload: str) -> str {
+    line_of(CaptureLine {
+        kind: "frame", record: w.stamp(), generation: .Some(generation), elapsed_us: .Some(elapsed_us),
+        payload: .Some(payload.clone()),
+    })
+}
+
+/// A resubscription was sent for one token, whose book now waits for a snapshot.
+pub fn CaptureWriter.resync(mut w: CaptureWriter, generation: u64, elapsed_us: u64, token: u64) -> str {
+    line_of(CaptureLine {
+        kind: "resync", record: w.stamp(), generation: .Some(generation), elapsed_us: .Some(elapsed_us), token: .Some(token),
+    })
+}
+
+pub fn CaptureWriter.drop(mut w: CaptureWriter, generation: u64, elapsed_us: u64, reason: str) -> str {
+    line_of(CaptureLine {
+        kind: "drop", record: w.stamp(), generation: .Some(generation), elapsed_us: .Some(elapsed_us), reason: .Some(reason.clone()),
+    })
+}
+
+/// The last line of a complete capture.
+pub fn CaptureWriter.end(mut w: CaptureWriter, elapsed_us: u64, s: Session) -> str {
+    line_of(CaptureLine {
+        kind: "end", record: w.stamp(), elapsed_us: .Some(elapsed_us), complete: .Some(true), books: .Some(s.seals()),
+    })
+}
+
+/// A seal for every tracked book, in token order.
+pub fn Session.seals(s: Session) -> Vec<BookSeal> {
+    let out: Vec<BookSeal> = []
+    for t in s.tokens {
+        out.push(BookSeal {
+            token: t.token.clone(), live: t.sync is .Live, seq: t.seq,
+            bids: t.book.count(.Bid), asks: t.book.count(.Ask), digest: hex16(t.book.digest()),
+        })
+    }
+    out
+}
+
+/// Sixteen lowercase hex digits.
+pub fn hex16(x: u64) -> str {
+    let out = ""
+    let shift: u64 = 64
+    while shift > 0 {
+        shift -= 4
+        let d = ((x >> shift) & 15).to_u8()
+        out.push_byte(if d < 10 { '0' + d } else { 'a' + (d - 10) })
+    }
+    out
+}

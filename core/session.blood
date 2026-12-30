@@ -1,0 +1,331 @@
+/// Keeps many token books in step with a stream. Implements the sequencing rules upstream
+/// documents: start from a snapshot, apply consecutive changes, rebuild after a gap.
+namespace polyblood
+
+/// Whether a token's book can be trusted, and if not, why.
+@derive(Copy, Eq, Show)
+pub enum Sync {
+    /// Waiting for the first snapshot of this connection.
+    Awaiting,
+    Live,
+    /// A numbered change was missed.
+    Gap { expected: u64, got: u64 },
+    /// The publisher restarted, so numbers no longer compare.
+    EpochChanged,
+    /// Changes stopped carrying numbers after they had carried them.
+    SequenceLost,
+    /// A snapshot or change held a level no book can hold, such as a price of 0 or 1.
+    Unusable,
+    /// The market resolved; the last book is history.
+    Resolved,
+}
+
+/// The last trade seen on a token.
+@derive(Copy, Eq, Show)
+pub struct Trade { pub price: Price, pub shares: Shares, pub side: Side, pub timestamp_ms: u64 }
+
+/// Per-token counters.
+@derive(Copy, Eq, Show)
+pub struct TokenStats {
+    pub snapshots: u64 = 0,
+    pub changes: u64 = 0,
+    /// Changes at or below the current sequence number, skipped as already applied.
+    pub duplicates: u64 = 0,
+    /// Changes that arrived while the book was not live.
+    pub ignored: u64 = 0,
+    /// Times the reported best prices were compared with this book, and how often they agreed.
+    pub top_checks: u64 = 0,
+    pub top_matches: u64 = 0,
+    pub resyncs: u64 = 0,
+}
+
+pub struct TokenBook {
+    pub token: str,
+    pub book: Book,
+    pub sync: Sync,
+    pub epoch: Option<str>,
+    pub seq: Option<u64>,
+    pub tick: Option<Price>,
+    pub last_trade: Option<Trade>,
+    /// Upstream time of the last applied snapshot or change.
+    pub source_ms: u64,
+    /// Local time of the last applied snapshot or change, on the caller's monotonic clock.
+    pub updated_us: u64,
+    pub stats: TokenStats,
+    /// Working state for the message being applied.
+    priv plan: Plan,
+}
+
+@derive(Copy)
+priv struct Plan { frame: u64 = 0, seq: Option<u64> = .None, fault: Option<Sync> = .None, top: Option<(Option<Price>, Option<Price>)> = .None }
+
+/// Whole-session counters.
+@derive(Copy, Eq, Show)
+pub struct SessionStats {
+    pub frames: u64 = 0,
+    pub bytes: u64 = 0,
+    pub events: u64 = 0,
+    pub invalid_frames: u64 = 0,
+    pub unknown_events: u64 = 0,
+    /// Events for tokens this session does not track, such as the mirror outcome.
+    pub foreign: u64 = 0,
+    pub pongs: u64 = 0,
+    /// Frames from an earlier connection, dropped unread.
+    pub old_generation: u64 = 0,
+}
+
+/// What one frame did.
+@derive(Copy, Eq, Show)
+pub struct Applied {
+    /// Whether any tracked book, trade or sync state changed.
+    pub changed: bool = false,
+    pub pong: bool = false,
+    /// Tokens that lost sync in this frame and need a fresh snapshot.
+    pub lost: u64 = 0,
+}
+
+pub struct Session {
+    pub tokens: Vec<TokenBook>,
+    pub generation: u64,
+    pub stats: SessionStats,
+    priv frame: Frame,
+}
+
+/// A session tracking `tokens`, with no connection yet.
+pub fn Session.new(tokens: [str]) -> Session {
+    let rows: Vec<TokenBook> = []
+    for t in tokens {
+        rows.push(TokenBook {
+            token: t.clone(), book: Book.empty(), sync: .Awaiting, epoch: .None, seq: .None, tick: .None,
+            last_trade: .None, source_ms: 0, updated_us: 0, stats: TokenStats {}, plan: Plan {},
+        })
+    }
+    Session { tokens: rows, generation: 0, stats: SessionStats {}, frame: Frame.empty() }
+}
+
+/// Starts a new connection. Every book waits for a fresh snapshot; nothing carries over.
+pub fn Session.open(mut s: Session, generation: u64) {
+    s.generation = generation
+    for t in mut s.tokens {
+        if t.sync is .Resolved { continue }
+        t.sync = .Awaiting
+        t.epoch = .None
+        t.seq = .None
+    }
+}
+
+/// Position of `token` in [[Session.tokens]].
+pub fn Session.find(s: Session, token: [u8]) -> Option<u64> {
+    for i in 0..s.tokens.len() {
+        if std.bytes.eq(s.tokens[i].token, token) { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether every token that can still trade has a live book.
+pub fn Session.is_live(s: Session) -> bool {
+    for t in s.tokens { if !(t.sync is .Live | .Resolved) { return false } }
+    true
+}
+
+/// Marks a token as waiting for the snapshot that a resubscription will bring.
+pub fn Session.await_snapshot(mut s: Session, index: u64) {
+    s.tokens[index].sync = .Awaiting
+    s.tokens[index].epoch = .None
+    s.tokens[index].seq = .None
+    s.tokens[index].stats.resyncs += 1
+}
+
+/// Applies one raw frame received on connection `generation` at `now_us`.
+///
+/// A frame that does not decode changes no book and fails. Within a message, a token's changes
+/// apply all together or not at all.
+pub fn Session.apply(mut s: Session, raw: [u8], generation: u64, now_us: u64) -> Applied fails { WireError } {
+    if generation != s.generation {
+        s.stats.old_generation += 1
+        return Applied {}
+    }
+    s.stats.frames += 1
+    s.stats.bytes += raw.len()
+    s.frame.decode(raw) catch {
+        e => {
+            s.stats.invalid_frames += 1
+            // A numbered book will notice whatever this frame held; an unnumbered one never could.
+            for t in mut s.tokens { if t.sync is .Live && t.seq is .None { t.sync = .SequenceLost } }
+            fail e
+        }
+    }
+    let out = Applied {}
+    for i in 0..s.frame.events.len() {
+        s.stats.events += 1
+        let event = s.frame.events[i]
+        match event {
+            .Book { token, .. } => if s.tracked(token, raw) is .Some(at) { apply_book(mut s, at, event, raw, now_us, mut out) },
+            .Changes { rows, timestamp_ms } => apply_changes(mut s, rows, timestamp_ms, raw, now_us, mut out),
+            .Trade { token, price, shares, side, timestamp_ms } => if s.tracked(token, raw) is .Some(at) {
+                s.tokens[at].last_trade = .Some(Trade { price, shares, side, timestamp_ms })
+                out.changed = true
+            },
+            .Tick { token, tick, .. } => if s.tracked(token, raw) is .Some(at) {
+                s.tokens[at].tick = .Some(tick)
+                out.changed = true
+            },
+            // The numbered changes already carry the best prices, so this adds nothing.
+            .BestPrices { .. } => (),
+            .Resolved { winner, .. } => if s.tracked(winner, raw) is .Some(at) {
+                s.tokens[at].sync = .Resolved
+                out.changed = true
+            },
+            .NewMarket => (),
+            .Pong => {
+                s.stats.pongs += 1
+                out.pong = true
+            }
+            .Unknown { .. } => s.stats.unknown_events += 1,
+        }
+    }
+    out
+}
+
+@inline
+priv fn Session.tracked(mut s: Session, token: Span, raw: [u8]) -> Option<u64> {
+    let at = s.find(token.of(raw))
+    if at is .None { s.stats.foreign += 1 }
+    at
+}
+
+priv fn lose(mut t: TokenBook, why: Sync, mut out: Applied) {
+    t.sync = why
+    out.lost += 1
+    out.changed = true
+}
+
+priv fn same_epoch(have: Option<str>, got: Option<Span>, raw: [u8]) -> bool {
+    match (have, got) {
+        (.Some(a), .Some(b)) => std.bytes.eq(a, b.of(raw)),
+        _ => false,
+    }
+}
+
+priv fn apply_book(mut s: Session, at: u64, event: Event, raw: [u8], now_us: u64, mut out: Applied) {
+    let .Book { epoch, seq, timestamp_ms, bids, asks, tick, last_trade: _, token: _ } = event else { return }
+    if s.tokens[at].sync is .Resolved { return }
+    if s.tokens[at].sync is .Live && same_epoch(s.tokens[at].epoch, epoch, raw) {
+        if s.tokens[at].seq is .Some(have) {
+            if seq is .Some(got) {
+                if got < have {
+                    s.tokens[at].stats.duplicates += 1
+                    return
+                }
+            }
+        }
+    }
+    let ok = try {
+        s.tokens[at].book.replace(s.frame.levels.view_of()[bids.from..bids.to], s.frame.levels.view_of()[asks.from..asks.to])?
+        true
+    } catch { BookError.DuplicatePrice { .. } | BookError.UntradablePrice { .. } => false }
+    if !ok {
+        lose(mut s.tokens[at], .Unusable, mut out)
+        return
+    }
+    s.tokens[at].sync = .Live
+    if !same_epoch(s.tokens[at].epoch, epoch, raw) {
+        s.tokens[at].epoch = match epoch { .Some(e) => .Some(std.text.from_utf8_lossy(e.of(raw))), .None => .None }
+    }
+    s.tokens[at].seq = seq
+    if tick is .Some(_) { s.tokens[at].tick = tick }
+    s.tokens[at].source_ms = timestamp_ms
+    s.tokens[at].updated_us = now_us
+    s.tokens[at].stats.snapshots += 1
+    out.changed = true
+}
+
+/// Checks every change against the token's sequence first, then applies the ones that hold.
+priv fn apply_changes(mut s: Session, rows: Rows, timestamp_ms: u64, raw: [u8], now_us: u64, mut out: Applied) {
+    // The event count is distinct for every event, so a stale plan is never mistaken for a fresh one.
+    let id = s.stats.events
+    let near: u64 = 0
+    for i in rows.from..rows.to {
+        let c = s.frame.changes[i]
+        let .Some(at) = find_near(s, c.token, raw, near) else { continue }
+        near = at
+        if s.tokens[at].plan.frame != id { s.tokens[at].plan = Plan { frame: id, seq: s.tokens[at].seq } }
+        if !(s.tokens[at].sync is .Live) || s.tokens[at].plan.fault is .Some(_) { continue }
+        let fault = next_seq(s.tokens[at], c, raw)
+        if fault is .Some(_) { s.tokens[at].plan.fault = fault }
+        else if c.seq is .Some(n) {
+            if (s.tokens[at].plan.seq ?? 0) < n || s.tokens[at].plan.seq is .None { s.tokens[at].plan.seq = .Some(n) }
+        }
+    }
+    near = 0
+    for i in rows.from..rows.to {
+        let c = s.frame.changes[i]
+        let .Some(at) = find_near(s, c.token, raw, near) else {
+            s.stats.foreign += 1
+            continue
+        }
+        near = at
+        if !(s.tokens[at].sync is .Live) {
+            s.tokens[at].stats.ignored += 1
+            continue
+        }
+        if s.tokens[at].plan.fault is .Some(why) {
+            lose(mut s.tokens[at], why, mut out)
+            continue
+        }
+        if is_old(s.tokens[at].seq, c.seq) {
+            s.tokens[at].stats.duplicates += 1
+            continue
+        }
+        // The first pass refused every untradable price, so this cannot fail.
+        s.tokens[at].book.set(c.side, c.level.price, c.level.shares) catch { _ => continue }
+        if c.seq is .Some(_) { s.tokens[at].seq = c.seq }
+        if s.tokens[at].epoch is .None {
+            if c.epoch is .Some(e) { s.tokens[at].epoch = .Some(std.text.from_utf8_lossy(e.of(raw))) }
+        }
+        s.tokens[at].plan.top = .Some((c.best_bid, c.best_ask))
+        s.tokens[at].source_ms = timestamp_ms
+        s.tokens[at].updated_us = now_us
+        s.tokens[at].stats.changes += 1
+        out.changed = true
+    }
+    for t in mut s.tokens {
+        if t.plan.frame != id || !(t.sync is .Live) { continue }
+        let .Some((bid, ask)) = t.plan.top else { continue }
+        t.plan.top = .None
+        if bid is .None && ask is .None { continue }
+        t.stats.top_checks += 1
+        if top_agrees(t.book, .Bid, bid) && top_agrees(t.book, .Ask, ask) { t.stats.top_matches += 1 }
+    }
+}
+
+/// Consecutive changes usually alternate between two tokens, so try the last match first.
+@inline
+priv fn find_near(s: Session, token: Span, raw: [u8], near: u64) -> Option<u64> {
+    if near < s.tokens.len() && std.bytes.eq(s.tokens[near].token, token.of(raw)) { return .Some(near) }
+    s.find(token.of(raw))
+}
+
+@inline
+priv fn is_old(have: Option<u64>, got: Option<u64>) -> bool {
+    match (have, got) { (.Some(h), .Some(g)) => g <= h, _ => false }
+}
+
+/// The fault `c` would cause after the changes already planned, if any.
+priv fn next_seq(t: TokenBook, c: Change, raw: [u8]) -> Option<Sync> {
+    if !c.level.price.is_tradable() { return .Some(.Unusable) }
+    let .Some(have) = t.plan.seq else { return .None }
+    let .Some(got) = c.seq else { return .Some(.SequenceLost) }
+    if t.epoch is .Some(_) && !same_epoch(t.epoch, c.epoch, raw) { return .Some(.EpochChanged) }
+    if got > have + 1 { return .Some(.Gap { expected: have + 1, got }) }
+    .None
+}
+
+/// Upstream reports an empty side as 0 (bids) or 1 (asks).
+priv fn top_agrees(b: Book, side: Side, reported: Option<Price>) -> bool {
+    let .Some(want) = reported else { return true }
+    match b.best(side) {
+        .Some(l) => l.price == want,
+        .None => !want.is_tradable(),
+    }
+}

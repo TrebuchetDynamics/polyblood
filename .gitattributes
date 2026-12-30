@@ -1,0 +1,5 @@
+* text=auto eol=lf
+*.blood linguist-language=Rust
+*.ndjson -diff
+package.lock linguist-generated
+workspace.lock linguist-generated

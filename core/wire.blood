@@ -1,0 +1,315 @@
+/// Decodes public market-channel frames and the REST `/book` body in one pass over the bytes.
+/// Every number is parsed exactly; a frame with any bad field is refused whole.
+namespace polyblood
+
+/// A byte range of the frame a [[Frame]] was decoded from.
+@derive(Copy, Eq, Show)
+pub struct Span { pub at: u64, pub len: u64 }
+
+/// The bytes `s` names in `raw`, which must be the frame it came from.
+@inline
+pub fn Span.of(s: Span, raw: [u8]) -> [u8] from { raw } { raw[s.at..s.at + s.len] }
+
+/// One absolute level change.
+@derive(Copy, Eq, Show)
+pub struct Change {
+    pub token: Span,
+    pub side: Side,
+    pub level: Level,
+    /// Upstream's best prices after this change; an empty side is sent as 0 or 1.
+    pub best_bid: Option<Price>,
+    pub best_ask: Option<Price>,
+    pub epoch: Option<Span>,
+    pub seq: Option<u64>,
+}
+
+/// A range of rows in one of [[Frame]]'s tables.
+@derive(Copy, Eq, Show)
+pub struct Rows { pub from: u64, pub to: u64 }
+
+/// One decoded message. Text stays in the frame as [[Span]]s.
+@derive(Copy, Eq, Show)
+pub enum Event {
+    Book {
+        token: Span, epoch: Option<Span>, seq: Option<u64>, timestamp_ms: u64,
+        bids: Rows, asks: Rows, tick: Option<Price>, last_trade: Option<Price>,
+    },
+    Changes { rows: Rows, timestamp_ms: u64 },
+    Trade { token: Span, price: Price, shares: Shares, side: Side, timestamp_ms: u64 },
+    Tick { token: Span, tick: Price, timestamp_ms: u64 },
+    BestPrices { token: Span, bid: Option<Price>, ask: Option<Price>, timestamp_ms: u64 },
+    Resolved { winner: Span, timestamp_ms: u64 },
+    /// Announces a market this session did not subscribe to.
+    NewMarket,
+    /// The application-level reply to `PING`.
+    Pong,
+    /// An event type this version does not know.
+    Unknown { kind: Span },
+}
+
+/// Why a frame was refused.
+@derive(Eq, Show)
+pub enum WireError {
+    /// Not JSON, or not the shape this event type has.
+    Json { at: u64 },
+    Missing { field: str },
+    Number { field: str, error: NumError },
+    /// A trade or change side other than `BUY` or `SELL`.
+    BadSide,
+}
+
+/// Reusable decode output. [[Frame.decode]] clears it first and keeps its capacity.
+pub struct Frame { pub events: Vec<Event>, pub changes: Vec<Change>, pub levels: Vec<Level> }
+
+pub fn Frame.empty() -> Frame { Frame { events: [], changes: [], levels: [] } }
+
+/// Decodes one text frame: `PONG`, one JSON object, or an array of them.
+pub fn Frame.decode(mut f: Frame, raw: [u8]) fails { WireError } {
+    f.events.clear()
+    f.changes.clear()
+    f.levels.clear()
+    let text = std.bytes.trim_ascii(raw)
+    if text.is_empty() { return }
+    if text == b"PONG" {
+        f.events.push(.Pong)
+        return
+    }
+    decode_json(mut f, raw) catch {
+        std.json.Bad { at, .. } => fail .Json { at },
+        WireError.Json { at } => fail .Json { at },
+        WireError.Missing { field } => fail .Missing { field },
+        WireError.Number { field, error } => fail .Number { field, error },
+        WireError.BadSide => fail .BadSide,
+    }
+}
+
+priv fn decode_json(mut f: Frame, raw: [u8]) fails { WireError, std.json.Bad } {
+    let p = std.json.Pull.new(raw)
+    if p.peek_kind()? is .Array {
+        p.enter_array()?
+        while p.next_elem_kind()? is .Some(_) { message(mut f, mut p, raw)? }
+    } else { message(mut f, mut p, raw)? }
+    if !p.at_end() { fail WireError.Json { at: p.offset() } }
+}
+
+/// Fields of any message, collected before `event_type` is known: upstream may send it last.
+priv struct Fields {
+    kind: Option<Span> = .None,
+    token: Option<Span> = .None,
+    epoch: Option<Span> = .None,
+    price: Option<Span> = .None,
+    size: Option<Span> = .None,
+    side: Option<Span> = .None,
+    best_bid: Option<Span> = .None,
+    best_ask: Option<Span> = .None,
+    tick: Option<Span> = .None,
+    last_trade: Option<Span> = .None,
+    winner: Option<Span> = .None,
+    timestamp: Option<Span> = .None,
+    seq: Option<u64> = .None,
+    bids: Option<Rows> = .None,
+    asks: Option<Rows> = .None,
+    changes: Option<Rows> = .None,
+}
+
+/// Reads a string or a bare number as text, or `.None` for null.
+priv fn text_span(mut p: std.json.Pull) -> Option<Span> fails { std.json.Bad } {
+    match p.peek_kind()? {
+        .Str => {
+            let s = p.read_str_raw()?
+            .Some(Span { at: p.offset() - 1 - s.len(), len: s.len() })
+        }
+        .Number => {
+            let s = p.read_raw()?
+            .Some(Span { at: p.offset() - s.len(), len: s.len() })
+        }
+        _ => {
+            p.skip_value()?
+            .None
+        }
+    }
+}
+
+priv fn read_seq(mut p: std.json.Pull) -> Option<u64> fails { std.json.Bad } {
+    if p.peek_kind()? is .Null {
+        p.read_null()?
+        return .None
+    }
+    .Some(p.read_u64()?)
+}
+
+priv fn message(mut f: Frame, mut p: std.json.Pull, raw: [u8]) fails { WireError, std.json.Bad } {
+    let m = Fields {}
+    p.enter_object()?
+    while p.next_field_key()? is .Some(key) {
+        // Dispatch on length first: most messages have ten or so keys and one comparison settles each.
+        match key.len() {
+            3 => if key == b"seq" { m.seq = read_seq(mut p)? } else { p.skip_value()? },
+            4 => if key == b"bids" { m.bids = .Some(read_levels(mut f, mut p, raw)?) }
+                else if key == b"asks" { m.asks = .Some(read_levels(mut f, mut p, raw)?) }
+                else if key == b"side" { m.side = text_span(mut p)? }
+                else if key == b"size" { m.size = text_span(mut p)? }
+                else { p.skip_value()? },
+            5 => if key == b"price" { m.price = text_span(mut p)? }
+                else if key == b"epoch" { m.epoch = text_span(mut p)? }
+                else { p.skip_value()? },
+            8 => if key == b"asset_id" { m.token = text_span(mut p)? }
+                else if key == b"best_bid" { m.best_bid = text_span(mut p)? }
+                else if key == b"best_ask" { m.best_ask = text_span(mut p)? }
+                else { p.skip_value()? },
+            9 => if key == b"timestamp" { m.timestamp = text_span(mut p)? }
+                else if key == b"tick_size" { m.tick = text_span(mut p)? }
+                else { p.skip_value()? },
+            10 => if key == b"event_type" { m.kind = text_span(mut p)? } else { p.skip_value()? },
+            13 => if key == b"price_changes" { m.changes = .Some(read_changes(mut f, mut p, raw)?) }
+                else if key == b"new_tick_size" { m.tick = text_span(mut p)? }
+                else { p.skip_value()? },
+            16 => if key == b"last_trade_price" { m.last_trade = text_span(mut p)? }
+                else if key == b"winning_asset_id" { m.winner = text_span(mut p)? }
+                else { p.skip_value()? },
+            _ => p.skip_value()?,
+        }
+    }
+    f.events.push(finish(m, raw)?)
+}
+
+priv fn finish(m: Fields, raw: [u8]) -> Event fails { WireError } {
+    let kind: [u8] = match m.kind {
+        .Some(k) => k.of(raw),
+        // The REST book has no event type.
+        .None => if m.bids is .Some(_) { b"book" } else { fail .Missing { field: "event_type" } },
+    }
+    let timestamp_ms = match m.timestamp {
+        .Some(t) => read_timestamp(t.of(raw)) catch { _ => fail .Number { field: "timestamp", error: .Malformed } },
+        .None => 0,
+    }
+    if kind == b"price_change" {
+        return .Changes { rows: m.changes ?? fail .Missing { field: "price_changes" }, timestamp_ms }
+    }
+    if kind == b"new_market" { return .NewMarket }
+    if kind == b"market_resolved" {
+        return .Resolved { winner: m.winner ?? fail .Missing { field: "winning_asset_id" }, timestamp_ms }
+    }
+    if kind == b"book" {
+        return .Book {
+            token: need(m.token, "asset_id")?, epoch: m.epoch, seq: m.seq, timestamp_ms,
+            bids: m.bids ?? fail .Missing { field: "bids" },
+            asks: m.asks ?? fail .Missing { field: "asks" },
+            tick: opt_price(m.tick, raw, "tick_size")?,
+            last_trade: opt_price(m.last_trade, raw, "last_trade_price")?,
+        }
+    }
+    if kind == b"last_trade_price" {
+        return .Trade {
+            token: need(m.token, "asset_id")?,
+            price: read_price(need(m.price, "price")?, raw, "price")?,
+            shares: read_shares(need(m.size, "size")?, raw)?,
+            side: read_side(need(m.side, "side")?, raw)?,
+            timestamp_ms,
+        }
+    }
+    if kind == b"tick_size_change" {
+        return .Tick {
+            token: need(m.token, "asset_id")?,
+            tick: read_price(need(m.tick, "new_tick_size")?, raw, "new_tick_size")?,
+            timestamp_ms,
+        }
+    }
+    if kind == b"best_bid_ask" {
+        return .BestPrices {
+            token: need(m.token, "asset_id")?,
+            bid: opt_price(m.best_bid, raw, "best_bid")?, ask: opt_price(m.best_ask, raw, "best_ask")?,
+            timestamp_ms,
+        }
+    }
+    .Unknown { kind: m.kind ?? Span { at: 0, len: 0 } }
+}
+
+/// Milliseconds since the Unix epoch.
+priv fn read_timestamp(text: [u8]) -> u64 fails { NumError } {
+    if text.is_empty() || text.len() > 18 { fail .Malformed }
+    let out: u64 = 0
+    for b in text { out = out * 10 + digit(b)? }
+    out
+}
+
+priv fn need(s: Option<Span>, field: str) -> Span fails { WireError } {
+    let .Some(x) = s else { fail .Missing { field: field.clone() } }
+    x
+}
+
+@inline
+priv fn read_price(s: Span, raw: [u8], field: str) -> Price fails { WireError } {
+    Price.parse(s.of(raw)) catch { e => fail .Number { field: field.clone(), error: e } }
+}
+
+/// An absent, null or empty price is `.None`; upstream sends `""` when nothing has traded.
+priv fn opt_price(s: Option<Span>, raw: [u8], field: str) -> Option<Price> fails { WireError } {
+    let .Some(x) = s else { return .None }
+    if x.len == 0 { return .None }
+    .Some(read_price(x, raw, field)?)
+}
+
+@inline
+priv fn read_shares(s: Span, raw: [u8]) -> Shares fails { WireError } {
+    Shares.parse(s.of(raw)) catch { e => fail .Number { field: "size", error: e } }
+}
+
+priv fn read_side(s: Span, raw: [u8]) -> Side fails { WireError } {
+    let t = s.of(raw)
+    if t == b"BUY" { return .Bid }
+    if t == b"SELL" { return .Ask }
+    fail .BadSide
+}
+
+priv fn read_levels(mut f: Frame, mut p: std.json.Pull, raw: [u8]) -> Rows fails { WireError, std.json.Bad } {
+    let from = f.levels.len()
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let price: Option<Span> = .None
+        let size: Option<Span> = .None
+        p.enter_object()?
+        while p.next_field_key()? is .Some(key) {
+            if key == b"price" { price = text_span(mut p)? }
+            else if key == b"size" { size = text_span(mut p)? }
+            else { p.skip_value()? }
+        }
+        f.levels.push(Level {
+            price: read_price(need(price, "price")?, raw, "price")?,
+            shares: read_shares(need(size, "size")?, raw)?,
+        })
+    }
+    Rows { from, to: f.levels.len() }
+}
+
+priv fn read_changes(mut f: Frame, mut p: std.json.Pull, raw: [u8]) -> Rows fails { WireError, std.json.Bad } {
+    let from = f.changes.len()
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) {
+        let m = Fields {}
+        p.enter_object()?
+        while p.next_field_key()? is .Some(key) {
+            if key == b"asset_id" { m.token = text_span(mut p)? }
+            else if key == b"price" { m.price = text_span(mut p)? }
+            else if key == b"size" { m.size = text_span(mut p)? }
+            else if key == b"side" { m.side = text_span(mut p)? }
+            else if key == b"best_bid" { m.best_bid = text_span(mut p)? }
+            else if key == b"best_ask" { m.best_ask = text_span(mut p)? }
+            else if key == b"epoch" { m.epoch = text_span(mut p)? }
+            else if key == b"seq" { m.seq = read_seq(mut p)? }
+            else { p.skip_value()? }
+        }
+        f.changes.push(Change {
+            token: need(m.token, "asset_id")?,
+            side: read_side(need(m.side, "side")?, raw)?,
+            level: Level {
+                price: read_price(need(m.price, "price")?, raw, "price")?,
+                shares: read_shares(need(m.size, "size")?, raw)?,
+            },
+            best_bid: opt_price(m.best_bid, raw, "best_bid")?,
+            best_ask: opt_price(m.best_ask, raw, "best_ask")?,
+            epoch: m.epoch, seq: m.seq,
+        })
+    }
+    Rows { from, to: f.changes.len() }
+}

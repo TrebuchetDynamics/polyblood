@@ -1,0 +1,154 @@
+/// One outcome token's aggregate order book.
+namespace polyblood
+
+/// Which side of the book a level rests on.
+@derive(Copy, Eq, Show)
+pub enum Side { Bid, Ask }
+
+/// Aggregate resting quantity at one price. Upstream sizes are absolute, never deltas.
+@derive(Copy, Eq, Show)
+pub struct Level { pub price: Price, pub shares: Shares }
+
+/// Why a snapshot was refused. The book it was meant for is left as it was.
+@derive(Copy, Eq, Show)
+pub enum BookError {
+    DuplicatePrice { price: Price },
+    /// Orders rest strictly between zero and one.
+    UntradablePrice { price: Price },
+}
+
+/// One side, sorted so the best level is last. The key is the price for bids and its complement
+/// for asks, so both sides ascend and share one search. Changes cluster at the best price, so the
+/// tail that an insert or a delete has to move is usually short.
+priv struct Ladder { keys: Vec<u64>, sizes: Vec<u64> }
+
+priv fn Ladder.empty() -> Ladder { Ladder { keys: [], sizes: [] } }
+
+/// First index whose key is at least `key`.
+@inline
+priv fn Ladder.seek(l: Ladder, key: u64) -> u64 {
+    let keys = l.keys.view_of()
+    let from: u64 = 0
+    let to = keys.len()
+    while from < to {
+        let mid = from + (to - from) / 2
+        if keys[mid] < key { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+/// Sets the absolute size at `key`; zero removes the level. Removing a missing level is a no-op.
+priv fn Ladder.set(mut l: Ladder, key: u64, size: u64) {
+    let n = l.keys.len()
+    let at = if n > 0 && l.keys[n - 1] < key { n } else { l.seek(key) }
+    if at < n && l.keys[at] == key {
+        if size == 0 {
+            let _ = l.keys.try_remove(at)
+            let _ = l.sizes.try_remove(at)
+        } else { l.sizes[at] = size }
+    } else if size > 0 {
+        // `at <= n` always holds, so neither insert can fail.
+        l.keys.insert_copy(at, key) catch { std.NotFound {} => return }
+        l.sizes.insert_copy(at, size) catch { std.NotFound {} => return }
+    }
+}
+
+/// An exact, deterministic aggregate book.
+pub struct Book { priv bids: Ladder, priv asks: Ladder }
+
+pub fn Book.empty() -> Book { Book { bids: Ladder.empty(), asks: Ladder.empty() } }
+
+@inline
+priv fn key_of(side: Side, price: Price) -> u64 {
+    if side is .Bid { price.micro() } else { SCALE - price.micro() }
+}
+
+priv fn level_at(l: Ladder, side: Side, i: u64) -> Level {
+    let price = if side is .Bid { l.keys[i] } else { SCALE - l.keys[i] }
+    // Keys and sizes came from a `Price` and a `Shares`, so rebuilding them cannot fail.
+    Level { price: Price.from_micro(price) ?? Price.ZERO, shares: Shares.from_micro(l.sizes[i]) ?? Shares.ZERO }
+}
+
+priv fn build(side: Side, levels: [Level]) -> Ladder fails { BookError } {
+    let out = Ladder { keys: Vec.with_capacity(levels.len()), sizes: Vec.with_capacity(levels.len()) }
+    for level in levels {
+        if level.shares.is_zero() { continue }
+        if !level.price.is_tradable() { fail .UntradablePrice { price: level.price } }
+        let key = key_of(side, level.price)
+        let n = out.keys.len()
+        if n == 0 || out.keys[n - 1] < key {
+            out.keys.push(key)
+            out.sizes.push(level.shares.micro())
+        } else {
+            let at = out.seek(key)
+            if out.keys[at] == key { fail .DuplicatePrice { price: level.price } }
+            out.set(key, level.shares.micro())
+        }
+    }
+    out
+}
+
+/// Replaces both sides at once. Level order does not matter and zero sizes are dropped. On
+/// failure nothing changes.
+pub fn Book.replace(mut b: Book, bids: [Level], asks: [Level]) fails { BookError } {
+    let new_bids = build(.Bid, bids)?
+    let new_asks = build(.Ask, asks)?
+    b.bids = move new_bids
+    b.asks = move new_asks
+}
+
+/// Sets the absolute size at one price; zero removes it. Setting the same size twice is a no-op.
+pub fn Book.set(mut b: Book, side: Side, price: Price, shares: Shares) fails { BookError } {
+    if !price.is_tradable() { fail .UntradablePrice { price } }
+    if side is .Bid { b.bids.set(price.micro(), shares.micro()) }
+    else { b.asks.set(SCALE - price.micro(), shares.micro()) }
+}
+
+/// Number of price levels on `side`.
+pub fn Book.count(b: Book, side: Side) -> u64 {
+    if side is .Bid { b.bids.keys.len() } else { b.asks.keys.len() }
+}
+
+/// The `depth`-th best level on `side`, zero being the best.
+pub fn Book.level(b: Book, side: Side, depth: u64) -> Option<Level> {
+    let n = b.count(side)
+    if depth >= n { return .None }
+    .Some(if side is .Bid { level_at(b.bids, side, n - 1 - depth) } else { level_at(b.asks, side, n - 1 - depth) })
+}
+
+/// The best level on `side`: highest bid or lowest ask.
+pub fn Book.best(b: Book, side: Side) -> Option<Level> { b.level(side, 0) }
+
+/// Up to `depth` levels, best first.
+pub fn Book.top(b: Book, side: Side, depth: u64) -> Vec<Level> {
+    let n = std.num.min(depth, b.count(side))
+    let out: Vec<Level> = Vec.with_capacity(n)
+    for i in 0..n { if b.level(side, i) is .Some(l) { out.push(l) } }
+    out
+}
+
+/// Whether the best bid is at or above the best ask.
+pub fn Book.is_crossed(b: Book) -> bool {
+    match (b.best(.Bid), b.best(.Ask)) {
+        (.Some(bid), .Some(ask)) => bid.price >= ask.price,
+        _ => false,
+    }
+}
+
+/// A 64-bit FNV-1a fingerprint of every level, for comparing two books cheaply. It detects
+/// accidents, not adversaries. Layout: bid count, bids worst to best as (price, size), ask count,
+/// asks worst to best, every number as eight little-endian bytes in millionths.
+pub fn Book.digest(b: Book) -> u64 {
+    let buf = std.bytes.Bytes.with_capacity(16 + 16 * (b.count(.Bid) + b.count(.Ask)))
+    buf.push_u64_le(b.count(.Bid))
+    for i in 0..b.bids.keys.len() {
+        buf.push_u64_le(b.bids.keys[i])
+        buf.push_u64_le(b.bids.sizes[i])
+    }
+    buf.push_u64_le(b.count(.Ask))
+    for i in 0..b.asks.keys.len() {
+        buf.push_u64_le(SCALE - b.asks.keys[i])
+        buf.push_u64_le(b.asks.sizes[i])
+    }
+    std.hash.fnv1a(buf.view_of())
+}

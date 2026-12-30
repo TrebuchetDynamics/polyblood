@@ -1,0 +1,116 @@
+namespace polyblood.estimate_tests
+
+priv fn some<T>(move o: Option<T>) -> T fails { std.NotFound } {
+    let .Some(x) = move o else { fail std.NotFound {} }
+    x
+}
+
+priv fn price(t: str) -> polyblood.Price fails { polyblood.NumError } { polyblood.Price.parse(t)? }
+priv fn shares(t: str) -> polyblood.Shares fails { polyblood.NumError } { polyblood.Shares.parse(t)? }
+
+priv fn level(p: str, s: str) -> polyblood.Level fails { polyblood.NumError } {
+    polyblood.Level { price: price(p)?, shares: shares(s)? }
+}
+
+priv fn sample() -> polyblood.Book fails { polyblood.NumError, polyblood.BookError } {
+    let b = polyblood.Book.empty()
+    b.replace([level("0.38", "30")?, level("0.39", "10")?], [level("0.42", "25")?, level("0.40", "20")?])?
+    b
+}
+
+priv fn buy(s: str) -> polyblood.Order fails { polyblood.NumError } {
+    polyblood.Order { action: .Buy, amount: .Shares(shares(s)?) }
+}
+
+test "a buy past visible liquidity reports the documented partial fill" {
+    let e = sample()?.estimate(buy("50")?)?
+    assert e.filled.to_text() == "45"
+    assert some(e.unfilled)?.to_text() == "5"
+    assert e.gross.to_text() == "18.5"
+    assert some(e.average)?.to_text() == "0.411111"
+    assert some(e.worst)?.to_text() == "0.42"
+    assert some(e.impact)?.to_text() == "0.02"
+    assert !e.complete
+    assert e.fill_ratio_micro == 900_000
+    assert e.fills.len() == 2
+    assert e.fee_status == .Excluded && e.fee_micro is .None
+}
+
+test "a sale walks bids from the highest down" {
+    let e = sample()?.estimate(polyblood.Order { action: .Sell, amount: .Shares(shares("20")?) })?
+    assert e.gross.to_text() == "7.7"
+    assert some(e.average)?.to_text() == "0.385"
+    assert some(e.worst)?.to_text() == "0.38"
+    assert e.complete
+}
+
+test "an order that exactly uses one level or every level is complete" {
+    let one = sample()?.estimate(buy("20")?)?
+    assert one.complete && one.fills.len() == 1 && some(one.impact)?.micro() == 0
+    let all = sample()?.estimate(buy("45")?)?
+    assert all.complete && all.fill_ratio_micro == 1_000_000
+}
+
+test "a budget can run out inside a level" {
+    let e = sample()?.estimate(polyblood.Order { action: .Buy, amount: .Budget(polyblood.Money.parse("10")?) })?
+    // 20 shares cost 8, and the remaining 2 dollars buy 2 / 0.42 shares, rounded down.
+    assert e.filled.to_text() == "24.761904"
+    assert e.complete
+    assert e.unfilled is .None
+    assert some(e.unspent)?.to_text() == "0.00000032"
+    assert e.gross.plus(some(e.unspent)?)? == polyblood.Money.parse("10")?
+}
+
+test "a limit that excludes every level fills nothing" {
+    let e = sample()?.estimate(polyblood.Order { limit: .Some(price("0.39")?), ..buy("5")? })?
+    assert e.filled.is_zero() && !e.complete && e.average is .None && e.worst is .None
+    let some = sample()?.estimate(polyblood.Order { limit: .Some(price("0.40")?), ..buy("50")? })?
+    assert some.filled.to_text() == "20"
+}
+
+test "orders that make no sense are refused" {
+    let b = sample()?
+    assert (try b.estimate(buy("0")?)) is .Err(.EmptyOrder)
+    assert (try b.estimate(polyblood.Order { action: .Sell, amount: .Budget(polyblood.Money.parse("1")?) })) is .Err(.BudgetOnSell)
+    b.set(.Bid, price("0.41")?, shares("1")?)?
+    assert (try b.estimate(buy("1")?)) is .Err(.CrossedBook)
+}
+
+test "an empty book or a missing side fills nothing" {
+    let b = polyblood.Book.empty()
+    assert !b.estimate(buy("1")?)?.complete
+    b.set(.Bid, price("0.5")?, shares("1")?)?
+    assert b.estimate(buy("1")?)?.filled.is_zero()
+}
+
+test "fees match the published tables" {
+    // docs.polymarket.com/trading/fees: 100 shares at rate 0.05.
+    for (at, dollars) in [("0.50", "1.25"), ("0.10", "0.45"), ("0.01", "0.0495"), ("0.95", "0.2375")] {
+        let b = polyblood.Book.empty()
+        b.set(.Ask, price(at)?, shares("100")?)?
+        let e = b.estimate(polyblood.Order { fees: .Schedule(polyblood.FeeSchedule { rate_micro: 50_000 }), ..buy("100")? })?
+        assert polyblood.format_micro(some(e.fee_micro)?) == dollars
+        assert e.fee_status == .Estimated
+    }
+}
+
+test "fees round half up at the fifth decimal" {
+    let b = polyblood.Book.empty()
+    b.set(.Ask, price("0.5")?, shares("1")?)?
+    // 0.0004 * 0.25 * 0.05 = 0.000005 rounds up to 0.00001, and half of that rounds to zero.
+    let fees: polyblood.Fees = .Schedule(polyblood.FeeSchedule { rate_micro: 50_000 })
+    assert some(b.estimate(polyblood.Order { fees, ..buy("0.0004")? })?.fee_micro)? == 10
+    assert some(b.estimate(polyblood.Order { fees, ..buy("0.0002")? })?.fee_micro)? == 0
+}
+
+test "liquidity metrics are exact and absent when a side is missing" {
+    let l = sample()?.liquidity()?
+    assert some(l.spread)?.to_text() == "0.01" && some(l.midpoint)?.to_text() == "0.395"
+    assert some(l.relative_spread_micro)? == 25_316
+    assert l.bid_shares.to_text() == "40" && l.ask_notional.to_text() == "18.5"
+    assert some(l.imbalance_micro)? == -58_823
+    let near = sample()?.liquidity(.Some(polyblood.Price.ZERO))?
+    assert near.bid_shares.to_text() == "10" && near.ask_shares.to_text() == "20"
+    let empty = polyblood.Book.empty().liquidity()?
+    assert empty.spread is .None && empty.midpoint is .None && empty.imbalance_micro is .None
+}

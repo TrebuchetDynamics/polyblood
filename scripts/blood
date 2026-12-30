@@ -1,0 +1,15 @@
+#!/bin/sh
+# Runs the pinned Blood toolchain. Blood asks Clang for `ld.lld` when one is on PATH; some
+# machines alias that name to GNU ld, which rejects LLD flags, so such an entry is skipped.
+set -eu
+root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+ver=$(sed -n 's/.*toolchain: "\(.*\)".*/\1/p' "$root/workspace.blood")
+bin="$root/.toolchain/blood-$ver/blood"
+[ -x "$bin" ] || { echo "Blood $ver is not installed: run scripts/bootstrap" >&2; exit 1; }
+if lld=$(command -v ld.lld) && ! "$lld" --version 2>/dev/null | grep -q LLD; then
+  skip=$(dirname -- "$lld"); clean=
+  oldifs=$IFS; IFS=:
+  for d in $PATH; do [ "$d" = "$skip" ] || clean="${clean:+$clean:}$d"; done
+  IFS=$oldifs; PATH=$clean
+fi
+exec env PATH="$(dirname -- "$bin"):$PATH" "$bin" "$@"

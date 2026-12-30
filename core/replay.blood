@@ -1,0 +1,160 @@
+/// Feeds a capture back through [[Session]], one line at a time, with no clock and no I/O.
+namespace polyblood
+
+@derive(Eq, Show)
+pub enum ReplayFault {
+    /// The first line is not a capture header.
+    NotACapture,
+    UnsupportedSchema { schema: str },
+    BadLine,
+    MissingField { field: str },
+    UnknownKind { kind: str },
+    /// Record numbers must count up by one.
+    Discontinuity { expected: u64, got: u64 },
+    TimeWentBack,
+    /// A frame or drop named a connection other than the open one, or a generation was reused.
+    WrongGeneration { expected: u64, got: u64 },
+    UnknownToken { index: u64 },
+    AfterEnd,
+    /// A rebuilt book differs from the one the recorder sealed.
+    SealMismatch { token: str, sealed: str, replayed: str },
+    /// The capture stops without its `end` line.
+    Incomplete,
+}
+
+/// A fault and the record it was found at; `0` is the header.
+@derive(Eq, Show)
+pub struct ReplayError { pub record: u64, pub fault: ReplayFault }
+
+@derive(Copy, Eq, Show)
+pub enum ReplayStep {
+    Header,
+    Opened { generation: u64 },
+    /// A frame was applied. `refused` frames were refused live as well.
+    Frame { applied: Applied, refused: bool },
+    Resync { token: u64 },
+    Dropped,
+    /// Every seal matched.
+    End,
+}
+
+pub struct Replay {
+    pub session: Session,
+    /// Last record applied.
+    pub record: u64,
+    pub elapsed_us: u64,
+    pub finished: bool,
+    pub polyblood: str,
+    pub started_at: str,
+    priv started: bool,
+}
+
+pub fn Replay.new() -> Replay {
+    Replay {
+        session: Session.new([]), record: 0, elapsed_us: 0, finished: false, polyblood: "", started_at: "", started: false,
+    }
+}
+
+/// Decodes the time of a line without applying it, so a player can wait first.
+pub fn CaptureLine.parse(line: [u8]) -> CaptureLine fails { ReplayFault } {
+    std.json.decode_bytes<CaptureLine>(line) catch { _ => fail .BadLine }
+}
+
+/// Applies one line.
+pub fn Replay.feed(mut r: Replay, line: [u8]) -> ReplayStep fails { ReplayError } {
+    let record = if r.started { r.record + 1 } else { 0 }
+    let parsed = CaptureLine.parse(line) catch {
+        fault => fail ReplayError { record, fault: if r.started { fault } else { .NotACapture } }
+    }
+    r.feed_line(parsed)?
+}
+
+/// Applies one parsed line.
+pub fn Replay.feed_line(mut r: Replay, line: CaptureLine) -> ReplayStep fails { ReplayError } {
+    let record = if r.started { r.record + 1 } else { 0 }
+    step(mut r, line) catch { fault => fail ReplayError { record, fault } }
+}
+
+/// Fails `Incomplete` unless the `end` line was reached.
+pub fn Replay.finish(r: Replay) fails { ReplayError } {
+    if !r.finished { fail ReplayError { record: r.record, fault: .Incomplete } }
+}
+
+priv fn step(mut r: Replay, line: CaptureLine) -> ReplayStep fails { ReplayFault } {
+    if !r.started { return header(mut r, line)? }
+    if r.finished { fail .AfterEnd }
+    let got = need_u64(line.record, "record")?
+    if got != r.record + 1 { fail .Discontinuity { expected: r.record + 1, got } }
+    let elapsed = need_u64(line.elapsed_us, "elapsed_us")?
+    if elapsed < r.elapsed_us { fail .TimeWentBack }
+    let out: ReplayStep = match line.kind {
+        "open" => {
+            let g = need_u64(line.generation, "generation")?
+            if g <= r.session.generation { fail .WrongGeneration { expected: r.session.generation + 1, got: g } }
+            r.session.open(g)
+            .Opened { generation: g }
+        }
+        "frame" => {
+            let g = same_generation(r, line)?
+            let .Some(payload) = line.payload else { fail .MissingField { field: "payload" } }
+            let res = try r.session.apply(payload, g, elapsed)
+            match res {
+                .Ok(applied) => .Frame { applied, refused: false },
+                .Err(_) => .Frame { applied: Applied {}, refused: true },
+            }
+        }
+        "resync" => {
+            let _ = same_generation(r, line)?
+            let index = need_u64(line.token, "token")?
+            if index >= r.session.tokens.len() { fail .UnknownToken { index } }
+            r.session.await_snapshot(index)
+            .Resync { token: index }
+        }
+        "drop" => {
+            let _ = same_generation(r, line)?
+            .Dropped
+        }
+        "end" => {
+            check_seals(r.session, line)?
+            r.finished = true
+            .End
+        }
+        other => fail .UnknownKind { kind: other.clone() },
+    }
+    r.record = got
+    r.elapsed_us = elapsed
+    out
+}
+
+priv fn header(mut r: Replay, line: CaptureLine) -> ReplayStep fails { ReplayFault } {
+    if line.kind != "header" { fail .NotACapture }
+    let .Some(schema) = line.schema else { fail .NotACapture }
+    if schema != CAPTURE_SCHEMA { fail .UnsupportedSchema { schema: schema.clone() } }
+    let .Some(tokens) = line.tokens else { fail .MissingField { field: "tokens" } }
+    r.session = Session.new(tokens)
+    r.polyblood = line.polyblood.clone() ?? ""
+    r.started_at = line.started_at.clone() ?? ""
+    r.started = true
+    .Header
+}
+
+priv fn need_u64(x: Option<u64>, field: str) -> u64 fails { ReplayFault } {
+    x ?? fail .MissingField { field: field.clone() }
+}
+
+priv fn same_generation(r: Replay, line: CaptureLine) -> u64 fails { ReplayFault } {
+    let g = need_u64(line.generation, "generation")?
+    if g != r.session.generation { fail .WrongGeneration { expected: r.session.generation, got: g } }
+    g
+}
+
+priv fn check_seals(s: Session, line: CaptureLine) fails { ReplayFault } {
+    let .Some(sealed) = line.books else { fail .MissingField { field: "books" } }
+    let rebuilt = s.seals()
+    if sealed.len() != rebuilt.len() { fail .MissingField { field: "books" } }
+    for i in 0..rebuilt.len() {
+        if sealed[i] != rebuilt[i] {
+            fail .SealMismatch { token: rebuilt[i].token.clone(), sealed: sealed[i].digest.clone(), replayed: rebuilt[i].digest.clone() }
+        }
+    }
+}

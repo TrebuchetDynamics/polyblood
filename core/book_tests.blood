@@ -1,0 +1,119 @@
+/// Differential tests: the production ladder against a deliberately naive model.
+namespace polyblood.book_tests
+
+/// Unsorted list of resting levels; every question is answered by a full scan.
+priv struct Model { rows: Vec<(polyblood.Side, u64, u64)> }
+
+priv fn Model.set(mut m: Model, side: polyblood.Side, price: u64, size: u64) {
+    m.rows.retain { r => !(r.0 == side && r.1 == price) }
+    if size > 0 { m.rows.push((side, price, size)) }
+}
+
+/// Best first, by repeated selection.
+priv fn Model.side(m: Model, side: polyblood.Side) -> Vec<(u64, u64)> {
+    let left: Vec<(u64, u64)> = []
+    for r in m.rows { if r.0 == side { left.push((r.1, r.2)) } }
+    let out: Vec<(u64, u64)> = []
+    while left.len() > 0 {
+        let pick: u64 = 0
+        for i in 0..left.len() {
+            let better = if side is .Bid { left[i].0 > left[pick].0 } else { left[i].0 < left[pick].0 }
+            if better { pick = i }
+        }
+        out.push(left[pick])
+        let _ = left.try_remove(pick)
+    }
+    out
+}
+
+priv fn price(micro: u64) -> polyblood.Price { polyblood.Price.from_micro(micro) ?? polyblood.Price.ZERO }
+priv fn shares(micro: u64) -> polyblood.Shares { polyblood.Shares.from_micro(micro) ?? polyblood.Shares.ZERO }
+
+priv fn agrees(b: polyblood.Book, m: Model) -> bool {
+    for side in [polyblood.Side.Bid, polyblood.Side.Ask] {
+        let want = m.side(side)
+        let got = b.top(side, std.u64.MAX)
+        if got.len() != want.len() || b.count(side) != want.len() { return false }
+        for i in 0..want.len() {
+            if got[i].price.micro() != want[i].0 || got[i].shares.micro() != want[i].1 { return false }
+        }
+    }
+    true
+}
+
+priv fn at(p: u64, s: u64) -> polyblood.Level { polyblood.Level { price: price(p), shares: shares(s) } }
+
+/// Total cost by brute force: buy one level at a time from the model.
+priv fn model_cost(m: Model, want: u64) -> (u64, polyblood.Money) fails { polyblood.NumError } {
+    let left = want
+    let cost = polyblood.Money.ZERO
+    for (p, s) in m.side(.Ask) {
+        let take = std.num.min(left, s)
+        cost = cost.plus(polyblood.Money.of(price(p), shares(take)))?
+        left -= take
+    }
+    (want - left, cost)
+}
+
+test "random updates and snapshots match the naive model after every step" (seed: u64, mut random: std.Tape) {
+    let book = polyblood.Book.empty()
+    let model = Model { rows: [] }
+    for _ in 0..120 {
+        if random.pick(25) == 0 {
+            model.rows.clear()
+            let bids: Vec<polyblood.Level> = []
+            let asks: Vec<polyblood.Level> = []
+            for i in 0..random.pick(12) {
+                let size = random.pick(5) * 1_000_001
+                bids.push(polyblood.Level { price: price((i + 1) * 10_000), shares: shares(size) })
+                asks.push(polyblood.Level { price: price((60 - i) * 10_000), shares: shares(size + 7) })
+                model.set(.Bid, (i + 1) * 10_000, size)
+                model.set(.Ask, (60 - i) * 10_000, size + 7)
+            }
+            book.replace(bids, asks)?
+        } else {
+            let bid = random.pick(2) == 0
+            let side: polyblood.Side = if bid { .Bid } else { .Ask }
+            let at = (if bid { 1 + random.pick(40) } else { 45 + random.pick(40) }) * 10_000
+            let size = if random.pick(3) == 0 { 0 } else { 1 + random.pick(9_999_999) }
+            book.set(side, price(at), shares(size))?
+            let once = book.digest()
+            book.set(side, price(at), shares(size))?
+            assert book.digest() == once
+            model.set(side, at, size)
+        }
+        assert agrees(book, model)
+        let want = 1 + random.pick(60_000_000)
+        let before = book.digest()
+        let got = book.estimate(polyblood.Order { action: .Buy, amount: .Shares(shares(want)) })?
+        let (filled, cost) = model_cost(model, want)?
+        assert got.filled.micro() == filled && got.gross == cost
+        assert got.complete == (filled == want)
+        assert book.digest() == before
+    }
+}
+
+test "a refused snapshot leaves the old book in place" {
+    let b = polyblood.Book.empty()
+    b.replace([at(400_000, 5)], [at(600_000, 5)])?
+    let before = b.digest()
+    assert (try b.replace([at(500_000, 1)], [at(700_000, 1), at(700_000, 2)])) is .Err(.DuplicatePrice { .. })
+    assert (try b.replace([at(0, 1)], [])) is .Err(.UntradablePrice { .. })
+    assert (try b.set(.Ask, polyblood.Price.ONE, shares(1))) is .Err(.UntradablePrice { .. })
+    assert b.digest() == before
+}
+
+test "deleting a level that is not there changes nothing" {
+    let b = polyblood.Book.empty()
+    b.set(.Bid, price(10_000), shares(0))?
+    assert b.best(.Bid) is .None && b.count(.Bid) == 0
+}
+
+test "a crossed book is detected" {
+    let b = polyblood.Book.empty()
+    b.set(.Bid, price(500_000), shares(1))?
+    assert !b.is_crossed()
+    b.set(.Ask, price(500_000), shares(1))?
+    assert b.is_crossed()
+    assert b.liquidity()?.spread == .Some(polyblood.Price.ZERO)
+}

@@ -1,0 +1,185 @@
+/// Read-only fill estimates: walk visible liquidity, change nothing, promise nothing.
+namespace polyblood
+
+/// The taker's direction. Buying lifts asks, selling hits bids.
+@derive(Copy, Eq, Show)
+pub enum Action { Buy, Sell }
+
+/// How much to trade.
+@derive(Copy, Eq, Show)
+pub enum Amount {
+    Shares(Shares),
+    /// The most gross dollars to spend; buys only.
+    Budget(Money),
+}
+
+/// Taker fee terms: `fee = shares * rate * price * (1 - price)`.
+@derive(Copy, Eq, Show)
+pub struct FeeSchedule { pub rate_micro: u64 }
+
+/// What an estimate may say about fees.
+@derive(Copy, Eq, Show)
+pub enum FeeStatus {
+    /// The caller asked for gross figures only.
+    Excluded,
+    /// Computed from the market's published schedule.
+    Estimated,
+    /// Fees may apply but their terms are unknown.
+    Unavailable,
+    /// The market charges no taker fee.
+    NotApplicable,
+}
+
+/// What the caller knows about fees.
+@derive(Copy, Eq, Show)
+pub enum Fees { Exclude, Unknown, Free, Schedule(FeeSchedule) }
+
+pub struct Order {
+    pub action: Action,
+    pub amount: Amount,
+    /// Worst acceptable price: a ceiling for buys, a floor for sells.
+    pub limit: Option<Price> = .None,
+    pub fees: Fees = .Exclude,
+}
+
+/// What one price level contributed.
+@derive(Copy, Eq, Show)
+pub struct Fill { pub price: Price, pub shares: Shares, pub gross: Money }
+
+@derive(Eq, Show)
+pub struct Estimate {
+    pub action: Action,
+    pub requested: Amount,
+    pub filled: Shares,
+    /// Shares left unfilled; absent for a budget order, whose size was never fixed.
+    pub unfilled: Option<Shares>,
+    /// Budget left unspent; absent for a share order.
+    pub unspent: Option<Money>,
+    /// Exact cost of a buy or proceeds of a sale, before fees.
+    pub gross: Money,
+    /// `gross / filled`, rounded half up; absent when nothing filled.
+    pub average: Option<Price>,
+    pub worst: Option<Price>,
+    /// Distance from the best eligible price to the worst price reached.
+    pub impact: Option<Price>,
+    /// Whether visible liquidity covered the request. A budget is covered when less than the
+    /// price of one millionth of a share remains.
+    pub complete: bool,
+    /// Filled share of the request in millionths, truncated so only a full fill reads as one.
+    pub fill_ratio_micro: u64,
+    pub fee_status: FeeStatus,
+    /// Total taker fee in millionths of a dollar, rounded half up to five decimals.
+    pub fee_micro: Option<u64>,
+    pub fills: Vec<Fill>,
+}
+
+@derive(Copy, Eq, Show)
+pub enum EstimateError {
+    /// Zero shares or zero dollars.
+    EmptyOrder,
+    /// A sale has proceeds, not a budget.
+    BudgetOnSell,
+    /// The best bid is at or above the best ask, so no price here can be trusted.
+    CrossedBook,
+    Number(NumError),
+}
+
+/// Walks `b` from its best eligible price until the order is covered or liquidity runs out.
+pub fn Book.estimate(b: Book, order: Order) -> Estimate fails { EstimateError } {
+    match order.amount {
+        .Shares(s) => if s.is_zero() { fail .EmptyOrder },
+        .Budget(m) => {
+            if order.action is .Sell { fail .BudgetOnSell }
+            if m.is_zero() { fail .EmptyOrder }
+        }
+    }
+    if b.is_crossed() { fail .CrossedBook }
+    walk(b, order) catch { e => fail .Number(e) }
+}
+
+priv fn walk(b: Book, order: Order) -> Estimate fails { NumError } {
+    let side: Side = if order.action is .Buy { .Ask } else { .Bid }
+    let filled = Shares.ZERO
+    let gross = Money.ZERO
+    let fee = std.u64.Wide { hi: 0, lo: 0 }
+    let fills: Vec<Fill> = []
+    let covered = false
+    let i: u64 = 0
+    while !covered {
+        let .Some(level) = b.level(side, i) else { break }
+        i += 1
+        if order.limit is .Some(limit) {
+            if order.action is .Buy && level.price > limit { break }
+            if order.action is .Sell && level.price < limit { break }
+        }
+        let want = match order.amount {
+            .Shares(s) => s.minus(filled),
+            .Budget(m) => m.minus(gross)?.shares_at(level.price)?,
+        }
+        let take = std.num.min(want, level.shares)
+        covered = want <= level.shares
+        if take.is_zero() { break }
+        let cost = Money.of(level.price, take)
+        filled = filled.plus(take)?
+        gross = gross.plus(cost)?
+        fills.push(Fill { price: level.price, shares: take, gross: cost })
+        if order.fees is .Schedule(f) { fee = wide_plus(fee, level_fee(f, take, level.price)?)? }
+    }
+    let worst: Option<Price> = if fills.len() > 0 { .Some(fills[fills.len() - 1].price) } else { .None }
+    let impact: Option<Price> = match worst {
+        .Some(w) => {
+            let best = fills[0].price.micro()
+            .Some(Price.from_micro(std.num.max(best, w.micro()) - std.num.min(best, w.micro()))?)
+        }
+        .None => .None,
+    }
+    Estimate {
+        action: order.action,
+        requested: order.amount,
+        filled,
+        unfilled: match order.amount { .Shares(s) => .Some(s.minus(filled)), .Budget(_) => .None },
+        unspent: match order.amount { .Budget(m) => .Some(m.minus(gross)?), .Shares(_) => .None },
+        gross,
+        average: if filled.is_zero() { .None } else { .Some(gross.per_share(filled)?) },
+        worst,
+        impact,
+        complete: covered,
+        fill_ratio_micro: ratio(order.amount, filled, gross, covered)?,
+        fee_status: match order.fees {
+            .Exclude => .Excluded, .Unknown => .Unavailable, .Free => .NotApplicable, .Schedule(_) => .Estimated,
+        },
+        fee_micro: match order.fees {
+            .Schedule(_) => .Some(fee_micro(fee)?),
+            .Free => .Some(0),
+            _ => .None,
+        },
+        fills,
+    }
+}
+
+/// `shares * price * (1 - price) * rate` in units of 10^-24 dollars, exactly: at most
+/// 10^18 * 2.5*10^11 * 10^6, which fits 128 bits.
+priv fn level_fee(f: FeeSchedule, shares: Shares, price: Price) -> std.u64.Wide fails { NumError } {
+    if f.rate_micro > SCALE { fail .OutOfRange }
+    shares.micro().mul_wide(price.micro() * price.complement().micro() * f.rate_micro)
+}
+
+priv fn wide_plus(a: std.u64.Wide, b: std.u64.Wide) -> std.u64.Wide fails { NumError } {
+    let (lo, carry) = a.lo.carrying_add(b.lo, false)
+    let (hi, over) = a.hi.carrying_add(b.hi, carry)
+    if over { fail .Overflow }
+    std.u64.Wide { hi, lo }
+}
+
+/// 10^-24 dollars to millionths, rounded half up at the fifth decimal as upstream documents.
+priv fn fee_micro(total: std.u64.Wide) -> u64 fails { NumError } {
+    wide_div_half_up(total, 10_000_000_000_000_000_000)? * 10
+}
+
+priv fn ratio(amount: Amount, filled: Shares, gross: Money, covered: bool) -> u64 fails { NumError } {
+    if covered { return SCALE }
+    match amount {
+        .Shares(s) => { let (q, _) = wide_div(filled.micro().mul_wide(SCALE), s.micro())?; q }
+        .Budget(m) => { let (q, _) = wide_div(gross.round_micro()?.mul_wide(SCALE), m.round_micro()?)?; q }
+    }
+}
