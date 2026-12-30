@@ -153,7 +153,7 @@ test "pongs, trades, ticks, resolution and unknown events are told apart" {
     let _ = s.apply("{\"event_type\":\"surprise\",\"x\":[1,{\"y\":null}]}", 1, 20)?
     assert s.stats.unknown_events == 1
     let _ = s.apply("{\"event_type\":\"market_resolved\",\"winning_asset_id\":\"$A\",\"assets_ids\":[\"$A\",\"$B\"]}", 1, 20)?
-    assert s.tokens[0].sync == .Resolved && s.is_live()
+    assert s.tokens[0].sync == .Resolved && s.tokens[1].sync == .Resolved && s.is_live()
     assert s.apply("[]", 1, 20)? == polyblood.Applied {}
 }
 

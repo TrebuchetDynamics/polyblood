@@ -37,6 +37,7 @@ exit code 2.
 
 - `book`, after every change. Use it only while `synchronized` is true and `stale` is false.
 - `status`, when the connection changes: `state` is `connected`, `disconnected` or
-  `resynchronizing`, and `reason` says why it dropped.
+  `resynchronizing`, and `reason` says why it dropped. Books printed before `disconnected`, or for
+  the token named by `resynchronizing`, are out of date until the next `book`.
 
 `elapsed_us` is monotonic time since the stream began. `source_time_ms` is upstream's clock.

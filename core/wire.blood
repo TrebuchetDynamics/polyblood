@@ -38,7 +38,8 @@ pub enum Event {
     Trade { token: Span, price: Price, shares: Shares, side: Side, timestamp_ms: u64 },
     Tick { token: Span, tick: Price, timestamp_ms: u64 },
     BestPrices { token: Span, bid: Option<Price>, ask: Option<Price>, timestamp_ms: u64 },
-    Resolved { winner: Span, timestamp_ms: u64 },
+    /// `tokens` are positions in `Frame.tokens`: every outcome of the market, winner included.
+    Resolved { winner: Span, tokens: Rows, timestamp_ms: u64 },
     /// Announces a market this session did not subscribe to.
     NewMarket,
     /// The application-level reply to `PING`.
@@ -59,15 +60,16 @@ pub enum WireError {
 }
 
 /// Reusable decode output. [[Frame.decode]] clears it first and keeps its capacity.
-pub struct Frame { pub events: Vec<Event>, pub changes: Vec<Change>, pub levels: Vec<Level> }
+pub struct Frame { pub events: Vec<Event>, pub changes: Vec<Change>, pub levels: Vec<Level>, pub tokens: Vec<Span> }
 
-pub fn Frame.empty() -> Frame { Frame { events: [], changes: [], levels: [] } }
+pub fn Frame.empty() -> Frame { Frame { events: [], changes: [], levels: [], tokens: [] } }
 
 /// Decodes one text frame: `PONG`, one JSON object, or an array of them.
 pub fn Frame.decode(mut f: Frame, raw: [u8]) fails { WireError } {
     f.events.clear()
     f.changes.clear()
     f.levels.clear()
+    f.tokens.clear()
     let text = std.bytes.trim_ascii(raw)
     if text.is_empty() { return }
     if text == b"PONG" {
@@ -110,6 +112,7 @@ priv struct Fields {
     bids: Option<Rows> = .None,
     asks: Option<Rows> = .None,
     changes: Option<Rows> = .None,
+    tokens: Option<Rows> = .None,
 }
 
 /// Reads a string or a bare number as text, or `.None` for null.
@@ -160,7 +163,9 @@ priv fn message(mut f: Frame, mut p: std.json.Pull, raw: [u8]) fails { WireError
             9 => if key == b"timestamp" { m.timestamp = text_span(mut p)? }
                 else if key == b"tick_size" { m.tick = text_span(mut p)? }
                 else { p.skip_value()? },
-            10 => if key == b"event_type" { m.kind = text_span(mut p)? } else { p.skip_value()? },
+            10 => if key == b"event_type" { m.kind = text_span(mut p)? }
+                else if key == b"assets_ids" { m.tokens = .Some(read_tokens(mut f, mut p)?) }
+                else { p.skip_value()? },
             13 => if key == b"price_changes" { m.changes = .Some(read_changes(mut f, mut p, raw)?) }
                 else if key == b"new_tick_size" { m.tick = text_span(mut p)? }
                 else { p.skip_value()? },
@@ -188,7 +193,10 @@ priv fn finish(m: Fields, raw: [u8]) -> Event fails { WireError } {
     }
     if kind == b"new_market" { return .NewMarket }
     if kind == b"market_resolved" {
-        return .Resolved { winner: m.winner ?? fail .Missing { field: "winning_asset_id" }, timestamp_ms }
+        return .Resolved {
+            winner: m.winner ?? fail .Missing { field: "winning_asset_id" },
+            tokens: m.tokens ?? Rows { from: 0, to: 0 }, timestamp_ms,
+        }
     }
     if kind == b"book" {
         return .Book {
@@ -280,6 +288,13 @@ priv fn read_levels(mut f: Frame, mut p: std.json.Pull, raw: [u8]) -> Rows fails
         })
     }
     Rows { from, to: f.levels.len() }
+}
+
+priv fn read_tokens(mut f: Frame, mut p: std.json.Pull) -> Rows fails { std.json.Bad } {
+    let from = f.tokens.len()
+    p.enter_array()?
+    while p.next_elem_kind()? is .Some(_) { if text_span(mut p)? is .Some(t) { f.tokens.push(t) } }
+    Rows { from, to: f.tokens.len() }
 }
 
 priv fn read_changes(mut f: Frame, mut p: std.json.Pull, raw: [u8]) -> Rows fails { WireError, std.json.Bad } {

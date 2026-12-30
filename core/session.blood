@@ -178,10 +178,11 @@ pub fn Session.apply(mut s: Session, raw: [u8], generation: u64, now_us: u64) ->
             },
             // The numbered changes already carry the best prices, so this adds nothing.
             .BestPrices { .. } => (),
-            .Resolved { winner, .. } => if s.tracked(winner, raw) is .Some(at) {
-                s.tokens[at].sync = .Resolved
-                out.changed = true
-            },
+            // Losing outcomes stop trading too, so their books must not look current.
+            .Resolved { winner, tokens, .. } => {
+                resolve(mut s, winner, raw, now_us, mut out)
+                for j in tokens.from..tokens.to { resolve(mut s, s.frame.tokens[j], raw, now_us, mut out) }
+            }
             .NewMarket => (),
             .Pong => {
                 s.stats.pongs += 1
@@ -198,6 +199,13 @@ priv fn Session.tracked(mut s: Session, token: Span, raw: [u8]) -> Option<u64> {
     let at = s.find(token.of(raw))
     if at is .None { s.stats.foreign += 1 }
     at
+}
+
+priv fn resolve(mut s: Session, token: Span, raw: [u8], now_us: u64, mut out: Applied) {
+    let .Some(at) = s.find(token.of(raw)) else { return }
+    s.tokens[at].sync = .Resolved
+    s.tokens[at].updated_us = now_us
+    out.changed = true
 }
 
 priv fn lose(mut t: TokenBook, why: Sync, mut out: Applied) {
