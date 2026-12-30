@@ -17,5 +17,5 @@ Seen live on 2026-12-30; each is handled.
 - Frames include changes for the opposite outcome's token.
 - `hash` is empty on the stream.
 
-In a check of 10,357 best prices that upstream reported beside its changes, every one equalled the
+In a check of 275,131 best prices that upstream reported beside its changes, every one equalled the
 best price in Polyblood's rebuilt book.

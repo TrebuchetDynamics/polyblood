@@ -24,4 +24,6 @@ A UTF-8 text file with one JSON object per line.
 - Replay fails at the exact record when a number is missing, time goes back, a line is damaged, or a
   book differs from its seal.
 
+Thirty busy tokens produced about 20 MB a minute. Captures compress well with ordinary tools.
+
 Frames that were refused live are recorded too, and replay refuses them again.

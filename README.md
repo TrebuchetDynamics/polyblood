@@ -74,8 +74,8 @@ Every command takes `--json`. The [CLI guide](docs/cli.md) covers the rest.
   `unavailable`, not zero.
 - **In sync, or it says so.** Books follow Polymarket's sequence numbers. After a gap, the book is
   marked stale and rebuilt from a new snapshot.
-- **Checked against upstream.** In a 40-second test on 30 live tokens, all 10,357 best prices that
-  Polymarket reported beside its changes equalled the rebuilt book's.
+- **Checked against upstream.** In a 15-minute recording of 30 live tokens, all 275,131 best prices
+  that Polymarket reported beside its changes equalled the rebuilt book's.
 - **Replayable.** Live data and replay run the same code. A recording ends with a digest of every
   book, and replay fails if one differs.
 
