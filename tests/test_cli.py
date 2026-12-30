@@ -335,6 +335,9 @@ class Captures(Case):
         e = self.doc(run("replay", self.cap, "--at", "50", "--buy", "100", "--json"), kind="estimate")
         self.assertEqual((e["source"], e["filled_shares"]), ("replay", "100"))
 
+    def test_the_committed_sample_still_replays(self):
+        self.assertTrue(self.doc(run("replay", str(ROOT / "examples" / "sample.ndjson"), "--json"))["verified"])
+
     def test_events_are_one_json_object_per_line(self):
         lines = run("replay", self.cap, "--events", "--json").stdout.splitlines()
         records = [json.loads(x).get("record") for x in lines[:-1]]

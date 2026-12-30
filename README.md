@@ -58,6 +58,12 @@ buy 500 shares of Louisville
 An estimate from visible orders at one moment. It is not a trade or a promise.
 ```
 
+Replay the real 12-second recording in this repository, without a network:
+
+```sh
+polyblood replay examples/sample.ndjson
+```
+
 Record a session, then prove that replaying it gives the same books:
 
 ```sh
