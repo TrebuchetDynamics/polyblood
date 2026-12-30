@@ -52,7 +52,7 @@ pub fn Recorder.note(mut r: Recorder, n: polyblood_net.Notice, now_us: u64) need
         }
         .Dropped { generation, reason, .. } => {
             if generation == r.open {
-                let line = r.lines.drop(generation, now_us, "$reason")
+                let line = r.lines.drop(generation, now_us, reason.label())
                 r.write(line)?
             }
         }

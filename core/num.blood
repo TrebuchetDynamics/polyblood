@@ -228,3 +228,11 @@ pub fn Money.to_text(m: Money) -> str {
     push_padded(mut out, pico, 100_000)
     trimmed(out.view_of())
 }
+
+/// The error as a phrase for people.
+pub fn NumError.describe(e: NumError) -> str {
+    match e {
+        .Empty => "a number is missing", .Malformed => "only digits and one decimal point are allowed",
+        .Precision => "more than six decimal places", .Overflow => "too large", .OutOfRange => "outside the allowed range",
+    }
+}

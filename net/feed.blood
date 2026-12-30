@@ -79,7 +79,7 @@ pub fn Feed.next(mut f: Feed, until_us: u64) -> Notice
         match f.link.poll(now) {
             .Stop => return .Stopped,
             .Connect => return connect(mut f),
-            .Drop { reason } => return hang_up(mut f, reason, "$reason"),
+            .Drop { reason } => return hang_up(mut f, reason, ""),
             .SendPing => {
                 if send(mut f, "PING") is .Some(why) { return hang_up(mut f, .TransportError, why) }
                 f.link.pinged(f.now_us())

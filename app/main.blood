@@ -42,7 +42,7 @@ priv fn run(cmd: Command) -> u8
         }
         _ => {
             let seed = std.sys.Clock.now()
-            provide { http.ClientFetch(endpoints().fetch_config()), http.Client.Retry(polyblood_net.default_retry(seed)) } {
+            provide { http.ClientFetch(endpoints()?.fetch_config()), http.Client.Retry(polyblood_net.default_retry(seed)) } {
                 match cmd { .Doctor(a) => doctor(a)?, other => { query(other)?; EXIT_OK } }
             }
         }
@@ -56,8 +56,8 @@ priv fn watch(a: WatchArgs) -> u8
     for t in a.tokens { titles.push(short_token(t)) }
     if show is .Screen {
         // Names are a courtesy; the feed works without them.
-        let c = polyblood_net.Config { endpoints: endpoints(), limits: polyblood_net.Limits { timeout_ms: 4_000 } }
-        provide { http.ClientFetch(endpoints().fetch_config()) } {
+        let c = polyblood_net.Config { endpoints: endpoints()?, limits: polyblood_net.Limits { timeout_ms: 4_000 } }
+        provide { http.ClientFetch(endpoints()?.fetch_config()) } {
             for i in 0..a.tokens.len() {
                 match try polyblood_net.market_of_token(c, a.tokens[i]) {
                     .Ok(m) => if m.outcome_of(a.tokens[i]) is .Some(o) { titles[i] = "${m.question} / ${o.label}" },

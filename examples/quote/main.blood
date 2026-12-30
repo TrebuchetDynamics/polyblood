@@ -1,0 +1,17 @@
+/// The library never picks a transport: `main` provides one, and a test would provide a stub.
+namespace example_quote
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() != 2 {
+        std.sys.Stdio.eprintln("usage: example_quote TOKEN_ID")
+        return 2
+    }
+    provide { http.DnsLookup, tls.awslc.Sys, tls.awslc.Live, http.ClientFetch(http.ClientFetchConfig.default()), http.Client.Retry(polyblood_net.default_retry(1)) } {
+        let s = polyblood_net.book(polyblood_net.Config {}, args[1]) catch { e => { std.sys.Stdio.eprintln("no book: $e"); return 1 } }
+        for side in [polyblood.Side.Bid, polyblood.Side.Ask] {
+            if s.tokens[0].book.best(side) is .Some(l) { std.sys.Stdio.eprintln("$side ${l.price.to_text()} x ${l.shares.to_text()}") }
+        }
+    }
+    0
+}

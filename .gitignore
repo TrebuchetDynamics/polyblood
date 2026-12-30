@@ -6,3 +6,4 @@
 .b2-link-*/
 *.polyblood.ndjson
 !/fixtures/**
+/dist/

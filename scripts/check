@@ -1,0 +1,11 @@
+#!/bin/sh
+# Everything CI runs, in the same order. Offline once the toolchain and packages are present.
+set -eu
+cd "$(dirname "$0")/.."
+echo "== types and effects"; scripts/blood check core net app examples/replay examples/quote experiments/blood/ladder
+echo "== unit tests";        scripts/blood test core net app | tail -1
+echo "== build";             scripts/blood build --release app -o build/polyblood
+echo "== process tests";     python3 tests/test_cli.py
+echo "== example";           scripts/blood run examples/replay
+echo "== documents";         python3 tests/test_docs.py
+echo "all checks passed"

@@ -6,23 +6,6 @@ priv fn emit<T: std.Json>(json: bool, doc: T, text: T -> str) needs { std.sys.St
     file(try std.sys.Stdio.write_out(if json { "${std.json.encode(doc)}\n" } else { text(doc) }))?
 }
 
-pub fn config_of(common: Common) -> polyblood_net.Config needs { std.sys.Env } {
-    let c = polyblood_net.Config {}
-    if common.timeout_ms > 0 { c.limits.timeout_ms = common.timeout_ms }
-    c.endpoints = endpoints()
-    c
-}
-
-/// Endpoint overrides, mostly for testing against a local stand-in.
-pub fn endpoints() -> polyblood_net.Endpoints needs { std.sys.Env } {
-    let e = polyblood_net.Endpoints {}
-    if std.sys.Env.var("POLYBLOOD_GAMMA_URL") is .Some(x) { e.gamma = x.clone() }
-    if std.sys.Env.var("POLYBLOOD_CLOB_URL") is .Some(x) { e.clob = x.clone() }
-    if std.sys.Env.var("POLYBLOOD_DATA_URL") is .Some(x) { e.data = x.clone() }
-    if std.sys.Env.var("POLYBLOOD_STREAM_URL") is .Some(x) { e.stream = x.clone() }
-    e
-}
-
 /// The value, or the network error as a [[Failure]].
 pub fn net<T>(move r: Result<T, polyblood_net.Error>) -> T fails { Failure } {
     match move r { .Ok(x) => x, .Err(e) => fail Failure.of_net(e) }
@@ -38,7 +21,7 @@ pub fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.F
 }
 
 pub fn num<T>(move r: Result<T, polyblood.NumError>) -> T fails { Failure } {
-    match move r { .Ok(x) => x, .Err(e) => fail Failure.usage("not a usable number: $e") }
+    match move r { .Ok(x) => x, .Err(e) => fail Failure.usage("That number is not usable: ${e.describe()}.") }
 }
 
 pub fn estimate_failure(e: polyblood.EstimateError) -> Failure {
@@ -46,61 +29,61 @@ pub fn estimate_failure(e: polyblood.EstimateError) -> Failure {
         .EmptyOrder => Failure.usage("The order size must be more than zero."),
         .BudgetOnSell => Failure.usage("A sale takes --shares, not --budget."),
         .CrossedBook => Failure { code: "BOOK_CROSSED", message: "The best bid is not below the best ask, so no estimate is safe. Try again.", retryable: true, exit: EXIT_UNSYNCHRONIZED },
-        .Number(n) => Failure.usage("The order is outside the supported range: $n"),
+        .Number(n) => Failure.usage("The order is not usable: ${n.describe()}."),
     }
 }
 
 /// Runs a request command.
-pub fn query(cmd: Command) needs { http.Client, std.sys.Stdio, std.sys.Env } fails { Failure } {
+pub fn query(cmd: Command) needs { http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Failure } {
     match cmd {
         .Search(a) => {
-            let page = net(try polyblood_net.search(config_of(a.common), a.query, a.limit, a.page))?
+            let page = net(try polyblood_net.search(config_of(a.common)?, a.query, a.limit, a.page))?
             emit_events(a.common.json, move page, 3)?
         }
         .Markets(.List(a)) => {
-            let page = net(try polyblood_net.markets(config_of(a.common), list_options(a)))?
+            let page = net(try polyblood_net.markets(config_of(a.common)?, list_options(a)))?
             let doc = MarketsView { schema: SCHEMA.clone(), kind: "markets", source: "gamma", markets: page.markets, malformed: page.malformed, next_cursor: page.next_cursor }
             emit(a.common.json, doc, markets_text)?
         }
         .Markets(.Show(a)) => {
-            let market = net(try polyblood_net.market(config_of(a.common), a.key))?
+            let market = net(try polyblood_net.market(config_of(a.common)?, a.key))?
             emit(a.common.json, MarketView { schema: SCHEMA.clone(), kind: "market", source: "gamma", market }, { d => market_text(d.market, "") })?
         }
         .Events(.List(a)) => {
-            let page = net(try polyblood_net.events(config_of(a.common), list_options(a)))?
+            let page = net(try polyblood_net.events(config_of(a.common)?, list_options(a)))?
             emit_events(a.common.json, move page, 3)?
         }
         .Events(.Show(a)) => {
-            let event = net(try polyblood_net.event(config_of(a.common), a.key))?
+            let event = net(try polyblood_net.event(config_of(a.common)?, a.key))?
             emit(a.common.json, EventView { schema: SCHEMA.clone(), kind: "event", source: "gamma", event }, { d => event_text(d.event, 1000) })?
         }
         .Resolve(a) => resolve(a)?,
         .Book(a) => {
-            let s = net(try polyblood_net.book(config_of(a.common), a.token))?
+            let s = net(try polyblood_net.book(config_of(a.common)?, a.token))?
             emit(a.common.json, num(try quote_view(s.tokens[0], "book", "clob", true, .Some(a.depth)))?, book_text)?
         }
         .Quote(a) => {
-            let s = net(try polyblood_net.book(config_of(a.common), a.token))?
+            let s = net(try polyblood_net.book(config_of(a.common)?, a.token))?
             emit(a.common.json, num(try quote_view(s.tokens[0], "quote", "clob", true, .None))?, quote_text)?
         }
         .Spread(a) => {
-            let s = net(try polyblood_net.book(config_of(a.common), a.token))?
+            let s = net(try polyblood_net.book(config_of(a.common)?, a.token))?
             emit(a.common.json, num(try quote_view(s.tokens[0], "spread", "clob", true, .None))?, { q => "${or_dash(q.spread)}\n" })?
         }
         .Liquidity(a) => {
             let within: Option<polyblood.Price> = match a.within { .Some(w) => .Some(num(try polyblood.Price.parse(w))?), .None => .None }
-            let s = net(try polyblood_net.book(config_of(a.common), a.token))?
+            let s = net(try polyblood_net.book(config_of(a.common)?, a.token))?
             emit(a.common.json, num(try liquidity_view(s.tokens[0], within))?, liquidity_text)?
         }
         .Estimate(.Buy(a)) => estimate(a, .Buy)?,
         .Estimate(.Sell(a)) => estimate(a, .Sell)?,
         .History(a) => {
-            let h = net(try polyblood_net.history(config_of(a.common), a.token, a.interval, a.bucket_seconds, a.limit, a.after))?
+            let h = net(try polyblood_net.history(config_of(a.common)?, a.token, a.interval, a.bucket_seconds, a.limit, a.after))?
             let doc = HistoryView { schema: SCHEMA.clone(), kind: "history", source: "data-api", token_id: a.token.clone(), points: h.points, next_cursor: h.next_cursor }
             emit(a.common.json, doc, history_text)?
         }
         .Trades(a) => {
-            let c = config_of(a.common)
+            let c = config_of(a.common)?
             let condition = if a.market.starts_with("0x") { a.market.clone() } else {
                 let m = net(try polyblood_net.market(c, a.market))?
                 let .Some(id) = m.condition_id else { fail Failure.usage("That market has no condition id, so it has no trades.") }
@@ -165,8 +148,8 @@ priv fn trades_text(d: TradesView) -> str {
 }
 
 /// A slug names a market or an event; markets are tried first.
-priv fn resolve(a: KeyArgs) needs { http.Client, std.sys.Stdio, std.sys.Env } fails { Failure } {
-    let c = config_of(a.common)
+priv fn resolve(a: KeyArgs) needs { http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs } fails { Failure } {
+    let c = config_of(a.common)?
     match try polyblood_net.market(c, a.key) {
         .Ok(market) => emit(a.common.json, MarketView { schema: SCHEMA.clone(), kind: "market", source: "gamma", market: market.clone() }, { d => market_text(d.market, "") })?,
         .Err(e) => {
@@ -184,12 +167,12 @@ pub fn amount_of(shares: Option<str>, budget: Option<str>) -> polyblood.Amount f
     fail Failure.usage("Say how much: --shares N or --budget DOLLARS.")
 }
 
-priv fn estimate(a: EstimateArgs, action: polyblood.Action) needs { http.Client, std.sys.Stdio, std.sys.Env }
+priv fn estimate(a: EstimateArgs, action: polyblood.Action) needs { http.Client, std.sys.Stdio, std.sys.Env, std.sys.Fs }
     fails { Failure } {
     // Arguments are checked before anything is sent.
     let amount = amount_of(a.shares, a.budget)?
     let limit: Option<polyblood.Price> = match a.limit_price { .Some(p) => .Some(num(try polyblood.Price.parse(p))?), .None => .None }
-    let c = config_of(a.common)
+    let c = config_of(a.common)?
     let market: Option<polyblood.Market> = .None
     let fees: polyblood.Fees = .Exclude
     if !a.no_fees {

@@ -1,0 +1,14 @@
+name: Bug
+description: Something is wrong or confusing
+labels: [bug]
+body:
+  - type: textarea
+    attributes:
+      label: What happened, and what did you expect?
+    validations: {required: true}
+  - type: textarea
+    attributes:
+      label: Command and output
+      description: Include `polyblood version`, and `polyblood doctor --network` for network problems. Captures are welcome; they hold public data only.
+      render: text
+    validations: {required: true}

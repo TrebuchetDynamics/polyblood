@@ -1,0 +1,60 @@
+namespace polyblood_cli.live_tests
+
+priv const BOOK: str = r#"{"event_type":"book","asset_id":"5","timestamp":"1","epoch":"e","seq":1,"bids":[{"price":"0.4","size":"100"},{"price":"0.39","size":"50"}],"asks":[{"price":"0.6","size":"25"}]}"#
+
+priv fn screen(rows: u64, cols: u64, color: bool) -> Vec<str> fails { polyblood.WireError } {
+    let s = polyblood.Session.new(["5"])
+    s.open(1)
+    let _ = s.apply(BOOK, 1, 1_000_000)?
+    let l = polyblood.Link.new(polyblood.LinkConfig {})
+    let _ = l.connecting()
+    l.subscribed(0)
+    l.received(1_000_000, true)
+    polyblood_cli.render(polyblood_cli.ScreenState { titles: ["Será? / Sí"], color }, s, l, 1_250_000, rows, cols)
+}
+
+test "the live screen shows state, spread and both ladders" {
+    let out = screen(24, 60, false)?
+    assert out[0] == "Será? / Sí"
+    assert out[1] == "LIVE  link live  updated 250 ms ago"
+    assert out[2] == "spread 0.2   mid 0.5   last -"
+    let text = std.text.join(out, "\n")
+    assert text.contains("       0.6                25 ")
+    assert text.contains("       0.4               100 #")
+    assert text.contains("0 changes  0 resyncs  0 drops   H help")
+}
+
+test "the live screen fits any window and never cuts a character in half" {
+    for cols in 1..70u64 {
+        for rows in 1..30u64 {
+            let out = screen(rows, cols, false)?
+            assert out.len() <= rows
+            for line in out { assert line.len() <= cols && std.text.from_utf8_lossy(line) == line }
+        }
+    }
+}
+
+test "color can be turned off entirely" {
+    assert !std.text.join(screen(24, 60, false)?, "").contains("\x1b")
+    assert std.text.join(screen(24, 60, true)?, "").contains("\x1b[32m")
+}
+
+test "keys are read and other escape sequences are skipped" {
+    assert polyblood_cli.keys(b"q") == [.Quit]
+    assert polyblood_cli.keys(b"\x03") == [.Interrupt]
+    assert polyblood_cli.keys(b"\x1b") == [.Quit]
+    assert polyblood_cli.keys(b"\x1b[A\x1b[B \x1b[Ir+-\th") == [.Up, .Down, .Freeze, .Resync, .More, .Less, .Next, .Help]
+    assert polyblood_cli.keys(b"\x1b[48;24;80t").is_empty()
+}
+
+test "upstream text cannot carry terminal controls" {
+    assert polyblood_cli.printable("a\x1b[31mb\nc") == "a [31mb c"
+}
+
+test "every failure has a stable code and no failure exits zero" {
+    let all: Vec<polyblood_net.Error> = [.NotFound, .RateLimited, .Status { code: 500 }, .Timeout, .Cancelled, .TooLarge { max: 1 }]
+    for e in all {
+        let f = polyblood_cli.Failure.of_net(e)
+        assert f.exit != 0 && !f.code.is_empty() && f.to_json().contains("\"kind\":\"error\"")
+    }
+}

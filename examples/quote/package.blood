@@ -1,0 +1,13 @@
+/// One live quote through the SDK. Run: scripts/blood run examples/quote -- TOKEN_ID
+Package {
+    name: "example_quote"
+    version: "0.0.0"
+    entry: "example_quote.main"
+    deps: [
+        Dep { name: "polyblood" }
+        Dep { name: "polyblood_net", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.awslc", source: .Blood, caps: [.Fs, .Random], allow_ffi: true }
+    ]
+}

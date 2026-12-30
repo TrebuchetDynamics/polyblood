@@ -1,0 +1,15 @@
+#!/bin/sh
+# Builds dist/polyblood-v<version>-linux-x86_64.tar.gz and its checksum from this checkout.
+set -eu
+cd "$(dirname "$0")/.."
+[ "$(uname -sm)" = "Linux x86_64" ] || { echo "releases are built on Linux x86_64 only" >&2; exit 1; }
+scripts/blood build --release app -o build/polyblood
+ver=$(build/polyblood --version)
+name="polyblood-v$ver-linux-x86_64"
+stage="build/$name"
+mkdir -p dist "$stage"
+cp build/polyblood README.md LICENSE CHANGELOG.md THIRD_PARTY_NOTICES.md capabilities.json "$stage/"
+# Fixed owner, order and time, so the same inputs give the same archive.
+tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" -C build -cf - "$name" | gzip -n -9 > "dist/$name.tar.gz"
+(cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")
+cat "dist/$name.tar.gz.sha256"

@@ -1,0 +1,57 @@
+/// Settings, most specific first: command line, `POLYBLOOD_*` variables, the configuration file,
+/// built-in defaults. No file is needed and none is ever written.
+namespace polyblood_cli
+
+/// The configuration file. Every field is optional.
+@derive(Eq, Show, std.Json)
+pub struct Settings {
+    @std.Json(omit_empty) pub timeout_ms: Option<u64> = .None,
+    @std.Json(omit_empty) pub gamma_url: Option<str> = .None,
+    @std.Json(omit_empty) pub clob_url: Option<str> = .None,
+    @std.Json(omit_empty) pub data_url: Option<str> = .None,
+    @std.Json(omit_empty) pub stream_url: Option<str> = .None,
+}
+
+/// `POLYBLOOD_CONFIG`, else `polyblood/config.json` in the user's configuration directory.
+pub fn config_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var("POLYBLOOD_CONFIG") is .Some(p) { return .Some(p.clone()) }
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(d) { if !d.is_empty() { return .Some("$d/polyblood/config.json") } }
+    match std.sys.Env.var("HOME") { .Some(h) => .Some("$h/.config/polyblood/config.json"), .None => .None }
+}
+
+/// The file's settings with environment variables laid over them. A missing file is normal,
+/// unless `POLYBLOOD_CONFIG` names it; a broken one is an error, never silently ignored.
+pub fn settings() -> Settings needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let s = Settings {}
+    if config_path() is .Some(path) {
+        let named = std.sys.Env.var("POLYBLOOD_CONFIG") is .Some(_)
+        match try std.sys.Fs.read(path) {
+            .Ok(raw) => s = std.json.decode_bytes<Settings>(raw) catch { _ => fail Failure.usage("$path is not a valid configuration file.") },
+            .Err(e) => if named || !(e.kind is .NotFound) { fail Failure.of_file(e) },
+        }
+    }
+    if std.sys.Env.var("POLYBLOOD_GAMMA_URL") is .Some(x) { s.gamma_url = .Some(x.clone()) }
+    if std.sys.Env.var("POLYBLOOD_CLOB_URL") is .Some(x) { s.clob_url = .Some(x.clone()) }
+    if std.sys.Env.var("POLYBLOOD_DATA_URL") is .Some(x) { s.data_url = .Some(x.clone()) }
+    if std.sys.Env.var("POLYBLOOD_STREAM_URL") is .Some(x) { s.stream_url = .Some(x.clone()) }
+    s
+}
+
+pub fn endpoints() -> polyblood_net.Endpoints needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let s = settings()?
+    let e = polyblood_net.Endpoints {}
+    if s.gamma_url is .Some(x) { e.gamma = x.clone() }
+    if s.clob_url is .Some(x) { e.clob = x.clone() }
+    if s.data_url is .Some(x) { e.data = x.clone() }
+    if s.stream_url is .Some(x) { e.stream = x.clone() }
+    e
+}
+
+/// The network configuration of one command.
+pub fn config_of(common: Common) -> polyblood_net.Config needs { std.sys.Env, std.sys.Fs } fails { Failure } {
+    let c = polyblood_net.Config { endpoints: endpoints()? }
+    // The option already falls back to `POLYBLOOD_TIMEOUT_MS`.
+    let ms: Option<u64> = if common.timeout_ms is .Some(_) { common.timeout_ms } else { settings()?.timeout_ms }
+    if ms is .Some(x) { if x > 0 { c.limits.timeout_ms = x } }
+    c
+}

@@ -1,0 +1,24 @@
+/// Replays a synthetic capture and prices an order against the result, without any network.
+namespace example_replay
+
+/// Every failure here is a bug in the example, so one text reason is enough.
+struct Broken { why: str }
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    show() catch { e => { std.sys.Stdio.eprintln("example failed: ${e.why}"); return 1 } }
+    0
+}
+
+priv fn show() needs { std.sys.Stdio } fails { Broken } {
+    let lines = polyblood.synthetic_capture(polyblood.SyntheticShape { messages: 200 }, "example") catch { e => fail Broken { why: "$e" } }
+    let replay = polyblood.Replay.new()
+    for line in lines { let _ = replay.feed(line) catch { e => fail Broken { why: "$e" } } }
+    // Fails unless the rebuilt books equal the ones sealed in the capture.
+    replay.finish() catch { e => fail Broken { why: "$e" } }
+
+    let budget = polyblood.Money.parse("250") catch { e => fail Broken { why: "$e" } }
+    let limit = polyblood.Price.parse("0.55") catch { e => fail Broken { why: "$e" } }
+    let order = polyblood.Order { action: .Buy, amount: .Budget(budget), limit: .Some(limit) }
+    let e = replay.session.tokens[0].book.estimate(order) catch { e => fail Broken { why: "$e" } }
+    std.sys.Stdio.write_out("250 dollars buy ${e.filled.to_text()} shares for ${e.gross.to_text()} across ${e.fills.len()} levels\n") catch { e => fail Broken { why: "$e" } }
+}

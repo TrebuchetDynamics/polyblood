@@ -23,7 +23,14 @@ priv fn read_failure(e: polyblood.ReplayError) -> Failure {
         .UnsupportedSchema { schema } => "this capture uses $schema, which this version cannot read",
         .Incomplete => "the capture was cut short; --allow-partial accepts it",
         .SealMismatch { token, .. } => "the rebuilt book of token $token differs from the recorded one",
-        other => "$other",
+        .BadLine => "this line is not a capture record",
+        .MissingField { field } => "the field $field is missing",
+        .UnknownKind { kind } => "the record kind $kind is unknown",
+        .Discontinuity { expected, got } => "expected record $expected but found $got",
+        .TimeWentBack => "time runs backwards here",
+        .WrongGeneration { expected, got } => "expected connection $expected but found $got",
+        .UnknownToken { index } => "token position $index does not exist",
+        .AfterEnd => "there is data after the end of the capture",
     }
     Failure { code: "CAPTURE", message: "Record ${e.record}: $why", retryable: false, exit: EXIT_PROTOCOL }
 }

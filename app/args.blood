@@ -6,8 +6,8 @@ namespace polyblood_cli
 pub struct Common {
     @cli.Command(help: "Print one versioned JSON document on stdout")
     json: bool = false,
-    @cli.Command(help: "Give up on a request after this many milliseconds", env: "POLYBLOOD_TIMEOUT_MS", default: "15000")
-    timeout_ms: u64,
+    @cli.Command(help: "Give up on a request after this many milliseconds; 15000 by default", env: "POLYBLOOD_TIMEOUT_MS")
+    timeout_ms: Option<u64> = .None,
 }
 
 @derive(cli.Command)

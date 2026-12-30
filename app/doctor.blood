@@ -24,7 +24,7 @@ pub fn doctor(a: DoctorArgs) -> u8 needs { std.sys.Host, http.Client, http.HostL
         .Ok(_) => check("tls-roots", true, "system certificates found"),
         .Err(e) => check("tls-roots", false, "no system certificates: $e. Install your system's ca-certificates package."),
     })
-    let e = endpoints()
+    let e = endpoints()?
     checks.push(check("endpoints", true, if e == (polyblood_net.Endpoints {}) { "public defaults" } else { "overridden by POLYBLOOD_*_URL" }))
     checks.push(check("terminal", true, if std.sys.Stdio.is_tty(1) { "live screen available" } else { "not a terminal; watch prints lines" }))
     if a.network {

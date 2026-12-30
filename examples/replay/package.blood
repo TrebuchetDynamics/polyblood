@@ -1,0 +1,8 @@
+/// The offline core alone: no capability but printing. Run: scripts/blood run examples/replay
+Package {
+    name: "example_replay"
+    version: "0.0.0"
+    entry: "example_replay.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "polyblood" }]
+}

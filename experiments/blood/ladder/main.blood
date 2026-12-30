@@ -1,0 +1,81 @@
+/// Three ways to keep one side of a book, on the same operations, checked against each other.
+namespace ladder_experiment
+
+struct Op { key: u64, size: u64 }
+
+/// Sorted arrays, best level last. `B` picks how the position is found.
+struct Sorted { keys: Vec<u64>, sizes: Vec<u64> }
+
+fn branching(keys: [u64], key: u64) -> u64 {
+    let from: u64 = 0
+    let to = keys.len()
+    while from < to {
+        let mid = from + (to - from) / 2
+        if keys[mid] < key { from = mid + 1 } else { to = mid }
+    }
+    from
+}
+
+/// Changes cluster at the best price, so walk back from the end.
+fn from_tail(keys: [u64], key: u64) -> u64 {
+    let at = keys.len()
+    while at > 0 && keys[at - 1] >= key { at -= 1 }
+    at
+}
+
+fn Sorted.put(mut l: Sorted, at: u64, key: u64, size: u64) {
+    if at < l.keys.len() && l.keys[at] == key {
+        if size == 0 {
+            let _ = l.keys.try_remove(at)
+            let _ = l.sizes.try_remove(at)
+        } else { l.sizes[at] = size }
+    } else if size > 0 {
+        l.keys.insert_copy(at, key) catch { std.NotFound {} => return }
+        l.sizes.insert_copy(at, size) catch { std.NotFound {} => return }
+    }
+}
+
+/// One slot per tick: constant-time updates, but the best level has to be searched for after a
+/// delete, and the array has to be rebuilt whenever upstream changes the tick.
+struct Dense { slots: Vec<u64>, best: u64 }
+
+fn Dense.put(mut d: Dense, slot: u64, size: u64) {
+    d.slots[slot] = size
+    if size > 0 { if slot > d.best { d.best = slot } }
+    else if slot == d.best { while d.best > 0 && d.slots[d.best] == 0 { d.best -= 1 } }
+}
+
+fn median(move xs: Vec<u64>) -> u64 { xs.sort(); xs[xs.len() / 2] }
+
+fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let r = polyblood.Rng.new(7)
+    let ops: Vec<Op> = []
+    for _ in 0..40_000u64 {
+        let far = std.num.min(r.below(498), std.num.min(r.below(498), r.below(498)))
+        ops.push(Op { key: (499 - far) * 1000, size: if r.below(5) == 0 { 0 } else { 1 + r.below(1_000_000) } })
+    }
+    let (a, b, c): (Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [])
+    for _ in 0..51u64 {
+        let x = Sorted { keys: [], sizes: [] }
+        let t0 = std.perf.now_ns()
+        for o in ops { let at = branching(x.keys, o.key); x.put(at, o.key, o.size) }
+        a.push(std.perf.now_ns() - t0)
+        let y = Sorted { keys: [], sizes: [] }
+        let t1 = std.perf.now_ns()
+        for o in ops { let at = from_tail(y.keys, o.key); y.put(at, o.key, o.size) }
+        b.push(std.perf.now_ns() - t1)
+        let z = Dense { slots: std.Vec.filled(500, 0), best: 0 }
+        let t2 = std.perf.now_ns()
+        for o in ops { z.put(o.key / 1000, o.size) }
+        c.push(std.perf.now_ns() - t2)
+        // All three must hold the same side.
+        assert x.keys == y.keys && x.sizes == y.sizes
+        let n: u64 = 0
+        for i in 0..500u64 { if z.slots[i] > 0 { assert x.keys[n] == i * 1000 && x.sizes[n] == z.slots[i]; n += 1 } }
+        assert n == x.keys.len() && z.best * 1000 == x.keys[n - 1]
+    }
+    let n = ops.len()
+    std.sys.Stdio.write_out("sorted, binary search  ${median(move a) / n} ns/op\n")?
+    std.sys.Stdio.write_out("sorted, from the tail  ${median(move b) / n} ns/op\n")?
+    std.sys.Stdio.write_out("dense tick array       ${median(move c) / n} ns/op\n")?
+}

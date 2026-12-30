@@ -154,3 +154,19 @@ pub fn Link.dropped(mut l: Link, reason: DropReason, now: u64, random: u64) {
 
 /// The user asked to stop.
 pub fn Link.close(mut l: Link) { l.state = .Closed }
+
+/// A stable lower-case word for logs, JSON and captures.
+pub fn LinkState.label(s: LinkState) -> str {
+    match s {
+        .Disconnected => "disconnected", .Connecting => "connecting", .Synchronizing => "synchronizing", .Live => "live",
+        .Recovering => "recovering", .Backoff => "waiting to reconnect", .Closed => "closed", .Failed => "failed",
+    }
+}
+
+/// A stable lower-case word for logs, JSON and captures.
+pub fn DropReason.label(r: DropReason) -> str {
+    match r {
+        .ConnectFailed => "connect_failed", .RemoteClosed => "remote_closed", .TransportError => "transport_error",
+        .HeartbeatTimeout => "heartbeat_timeout", .SnapshotTimeout => "snapshot_timeout",
+    }
+}

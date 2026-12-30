@@ -147,6 +147,28 @@ class Requests(Case):
         self.assertEqual(self.doc(r, 3)["error"]["code"], "CONNECT")
 
 
+class Configuration(Case):
+    def test_the_command_line_beats_the_environment_beats_the_file(self):
+        with Server({"/book": ok(BOOK)}) as good, Server({"/book": [(404, {}, "{}")]}) as bad:
+            url = lambda s: s.env()["POLYBLOOD_CLOB_URL"]
+            with open(self.path("c.json"), "w") as f:
+                json.dump({**{k[10:].lower(): v for k, v in good.env().items()}, "timeout_ms": 9000}, f)
+            file = {"POLYBLOOD_CONFIG": self.path("c.json")}
+            self.assertEqual(run("spread", TOKEN, env=file).stdout, "0.02\n")
+            self.assertEqual(run("spread", TOKEN, env={**file, "POLYBLOOD_CLOB_URL": url(bad)}).returncode, 10)
+        with Server({"/book": [("hang", {}, 2)]}) as slow:
+            for args, env in ((["--timeout-ms", "200"], {"POLYBLOOD_TIMEOUT_MS": "60000"}), ([], {"POLYBLOOD_TIMEOUT_MS": "200"})):
+                t = time.time()
+                self.assertEqual(run("spread", TOKEN, *args, server=slow, env=env).returncode, 3)
+                self.assertLess(time.time() - t, 4)
+
+    def test_a_broken_or_missing_named_file_is_reported(self):
+        with open(self.path("c.json"), "w") as f:
+            f.write("{oops")
+        self.assertEqual(run("spread", TOKEN, env={"POLYBLOOD_CONFIG": self.path("c.json")}).returncode, 2)
+        self.assertEqual(run("spread", TOKEN, env={"POLYBLOOD_CONFIG": self.path("none")}).returncode, 5)
+
+
 class Stream(Case):
     def lines(self, r):
         return [json.loads(x) for x in r.stdout.splitlines()]
@@ -186,6 +208,7 @@ class Stream(Case):
             self.assertEqual(s.connections, 2)
         states = [x["state"] for x in self.lines(r) if x["kind"] == "status"]
         self.assertEqual(states, ["connected", "disconnected", "connected"])
+        self.assertEqual([x["reason"] for x in self.lines(r) if x.get("state") == "disconnected"], ["remote_closed"])
         self.assertEqual(self.lines(r)[-1]["best_bid"], "0.35")
         self.assertEqual(run("replay", self.path("c"), "--verify").returncode, 0)
 
@@ -301,7 +324,7 @@ class Captures(Case):
         torn = "".join(lines[:100]) + lines[100][:40]
         self.assertEqual(damaged("torn", torn).returncode, 4)
         self.assertFalse(self.doc(damaged("torn2", torn, "--allow-partial"))["verified"])
-        self.assertIn("Discontinuity", damaged("gap", "".join(lines[:50] + lines[51:])).stdout)
+        self.assertIn("expected record", damaged("gap", "".join(lines[:50] + lines[51:])).stdout)
         self.assertEqual(damaged("edit", "".join(lines[:-3]) + lines[-3].replace('\\"size\\":\\"', '\\"size\\":\\"1') + "".join(lines[-2:])).returncode, 4)
         self.assertEqual(damaged("other", "hello\n").returncode, 4)
         self.assertEqual(run("replay", self.path("missing")).returncode, 5)

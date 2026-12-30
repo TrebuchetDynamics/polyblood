@@ -1,0 +1,17 @@
+name: Live
+# Talks to Polymarket's public endpoints, so it runs only when someone asks.
+on: workflow_dispatch
+permissions:
+  contents: read
+jobs:
+  live:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update -q && sudo apt-get install -qy clang lld
+      - run: scripts/bootstrap
+      - run: scripts/blood build --release app -o build/polyblood
+      - run: scripts/live-test

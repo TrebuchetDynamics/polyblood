@@ -9,10 +9,10 @@ pub enum Ending { Finished, Interrupted, GaveUp }
 pub enum Display { Nothing, Json, Lines, Screen }
 
 @derive(std.Json)
-priv struct StatusView { schema: str, kind: str, state: str, generation: u64, elapsed_us: u64, detail: str }
+priv struct StatusView { schema: str, kind: str, state: str, generation: u64, elapsed_us: u64, reason: Option<str>, detail: str }
 
-priv fn print_status(state: str, generation: u64, elapsed_us: u64, detail: str) needs { std.sys.Stdio } fails { Failure } {
-    let v = StatusView { schema: SCHEMA.clone(), kind: "status", state: state.clone(), generation, elapsed_us, detail: detail.clone() }
+priv fn print_status(state: str, generation: u64, elapsed_us: u64, reason: Option<str>, detail: str) needs { std.sys.Stdio } fails { Failure } {
+    let v = StatusView { schema: SCHEMA.clone(), kind: "status", state: state.clone(), generation, elapsed_us, reason: reason.clone(), detail: detail.clone() }
     file(try std.sys.Stdio.write_out("${std.json.encode(v)}\n"))?
 }
 
@@ -39,13 +39,13 @@ priv fn print_notice(f: polyblood_net.Feed, n: polyblood_net.Notice, show: Displ
                 }
             }
         }
-        .Opened { generation } => if show is .Json { print_status("connected", generation, now, "")? } else { std.sys.Stdio.eprintln("connected") },
+        .Opened { generation } => if show is .Json { print_status("connected", generation, now, .None, "")? } else { std.sys.Stdio.eprintln("connected") },
         .Resync { token } => {
             let id = f.session.tokens[token].token
-            if show is .Json { print_status("resynchronizing", f.link.generation, now, id)? } else { std.sys.Stdio.eprintln("resynchronizing ${short_token(id)}") }
+            if show is .Json { print_status("resynchronizing", f.link.generation, now, .None, id)? } else { std.sys.Stdio.eprintln("resynchronizing ${short_token(id)}") }
         }
         .Dropped { generation, reason, detail } => {
-            if show is .Json { print_status("disconnected", generation, now, "$reason: $detail")? } else { std.sys.Stdio.eprintln("disconnected: $reason: $detail") }
+            if show is .Json { print_status("disconnected", generation, now, .Some(reason.label()), detail)? } else { std.sys.Stdio.eprintln("disconnected: ${reason.label()}: $detail") }
         }
         .Idle | .Stopped => (),
     }
@@ -74,7 +74,7 @@ pub struct LiveResult { pub ending: Ending, pub recording: Option<RecordingView>
 pub fn follow(plan: LivePlan, titles: Vec<str>) -> LiveResult
     needs { std.sys.Host, tls.Tls, http.HostLookup, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Failure } {
     let options = polyblood_net.FeedOptions { link: polyblood.LinkConfig { max_attempts: plan.max_attempts } }
-    let config = polyblood_net.Config { endpoints: endpoints() }
+    let config = polyblood_net.Config { endpoints: endpoints()? }
     match try polyblood_net.check_tokens(plan.tokens) { .Ok(_) => (), .Err(e) => fail Failure.of_net(e) }
     let rec: Option<Recorder> = match plan.record {
         .Some(path) => .Some(Recorder.create(path, config.endpoints.stream, plan.tokens)?),
@@ -225,7 +225,7 @@ pub fn render(s: ScreenState, session: polyblood.Session, link: polyblood.Link, 
         .Awaiting => "WAITING FOR SNAPSHOT", .Resolved => "RESOLVED", _ => "OUT OF SYNC",
     }
     let age = (now_us - t.updated_us) / 1000
-    let state = "$word  ${link.state}  updated ${if t.updated_us == 0 { "never" } else { "$age ms ago" }}"
+    let state = "$word  link ${link.state.label()}  updated ${if t.updated_us == 0 { "never" } else { "$age ms ago" }}"
     out.push(paint(s, if live { "32" } else { "31" }, fit(state, cols)))
     let q = t.book.liquidity(.Some(polyblood.Price.ZERO)) catch { _ => return out }
     out.push(fit("spread ${price_or_dash(q.spread)}   mid ${price_or_dash(q.midpoint)}   last ${match t.last_trade { .Some(x) => x.price.to_text(), .None => "-" }}", cols))
@@ -284,7 +284,7 @@ priv fn screen_loop(mut f: polyblood_net.Feed, mut rec: Option<Recorder>, plan: 
             let n = f.next(now + 15_000)
             note(mut rec, n, f)?
             if n is .Stopped { break Ending.GaveUp }
-            if n is .Dropped { reason, .. } { state.note = "  last drop: $reason" }
+            if n is .Dropped { reason, .. } { state.note = "  last drop: ${reason.label()}" }
             let got = host.read(std.sys.Clock.now(), mut input)
             if got < 0 { break Ending.Finished }
             let stop: Option<Ending> = .None

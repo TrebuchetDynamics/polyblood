@@ -1,0 +1,8 @@
+/// Which ladder layout is fastest on the traffic we see? Run: scripts/blood run --release experiments/blood/ladder
+Package {
+    name: "ladder_experiment"
+    version: "0.0.0"
+    entry: "ladder_experiment.main"
+    caps: [.Stdio]
+    deps: [Dep { name: "polyblood" }]
+}

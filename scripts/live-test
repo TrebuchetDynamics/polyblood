@@ -1,0 +1,21 @@
+#!/bin/sh
+# Opt-in check against the public service: reach everything, record briefly, replay exactly.
+set -eu
+cd "$(dirname "$0")/.."
+bin=build/polyblood
+work=$(mktemp -d)
+"$bin" doctor --network
+"$bin" markets list --active --order volume24hr -n 20 --json > "$work/markets.json"
+tokens=$(python3 -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+print(*[m["outcomes"][0]["token_id"] for m in d["markets"] if m["order_book"] and m["accepting_orders"]][:8])' "$work/markets.json")
+# shellcheck disable=SC2086 # one argument per token
+"$bin" record $tokens -o "$work/capture.ndjson" --seconds 20
+"$bin" replay "$work/capture.ndjson" --verify
+"$bin" replay "$work/capture.ndjson" --json > "$work/replay.json"
+python3 -c 'import json,sys
+d=json.load(open(sys.argv[1]))
+a,b=d["upstream_matches"],d["upstream_checks"]
+print(f"best prices equal to the ones upstream reported: {a} of {b}")
+sys.exit(a!=b)' "$work/replay.json"
+echo "files are in $work"
