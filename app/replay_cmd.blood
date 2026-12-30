@@ -102,10 +102,10 @@ priv fn play(mut lines: std.io.FdLineReader, a: ReplayArgs) -> polyblood.Replay 
             match try polyblood.CaptureLine.parse(line) {
                 .Err(_) => (),
                 .Ok(next) => if next.elapsed_us is .Some(at) {
-                    if a.until_ms is .Some(ms) { if at > ms * 1000 { stopped = true; break } }
+                    if a.until_ms is .Some(ms) { if at > ms.saturating_mul(1000) { stopped = true; break } }
                     if a.speed is .Some(speed) {
                         if speed == 0 { fail Failure.usage("--speed must be at least 1.") }
-                        let due = start + at * 1000 / speed
+                        let due = start.saturating_add(at.saturating_mul(1000) / speed)
                         let now = std.sys.Clock.now()
                         if now < due { std.sys.Clock.sleep(std.time.nanos(due - now)) }
                     }

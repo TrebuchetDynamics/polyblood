@@ -90,7 +90,7 @@ priv fn step(mut r: Replay, line: CaptureLine) -> ReplayStep fails { ReplayFault
     let out: ReplayStep = match line.kind {
         "open" => {
             let g = need_u64(line.generation, "generation")?
-            if g <= r.session.generation { fail .WrongGeneration { expected: r.session.generation + 1, got: g } }
+            if g <= r.session.generation { fail .WrongGeneration { expected: r.session.generation.saturating_add(1), got: g } }
             r.session.open(g)
             .Opened { generation: g }
         }

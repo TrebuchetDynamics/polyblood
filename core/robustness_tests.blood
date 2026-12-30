@@ -1,0 +1,68 @@
+/// Damaged input may be refused, but it must never stop the program.
+namespace polyblood.robustness_tests
+
+priv const FRAMES: [str; 4] = [
+    r#"[{"market":"0x01","asset_id":"5","timestamp":"1700000000000","hash":"","epoch":"e1","seq":41,"bids":[{"price":"0.40","size":"10"}],"asks":[{"price":"0.45","size":"7"}],"tick_size":"0.01","event_type":"book"}]"#,
+    r#"{"event_type":"price_change","timestamp":"1700000000001","price_changes":[{"asset_id":"5","price":"0.41","size":"5","side":"BUY","epoch":"e1","seq":42,"best_bid":"0.41","best_ask":"0.45"}]}"#,
+    r#"{"event_type":"last_trade_price","asset_id":"5","price":"0.42","size":"219.217767","side":"SELL","timestamp":"5"}"#,
+    r#"{"event_type":"market_resolved","winning_asset_id":"5","assets_ids":["5","6"]}"#,
+]
+
+/// `text` with up to four bytes replaced, removed or repeated.
+priv fn damage(text: str, mut r: polyblood.Rng) -> Vec<u8> {
+    let raw = std.bytes.of_str(text).clone()
+    let marks = b"0123456789.-\"{}[],:\\ eE\x00\xff"
+    for _ in 0..1 + r.below(4) {
+        let at = r.below(raw.len())
+        match r.below(3) {
+            0 => raw[at] = marks[r.below(marks.len())],
+            1 => { let _ = raw.try_remove(at) }
+            _ => raw.push(raw[at]),
+        }
+    }
+    raw
+}
+
+test "damaged frames never stop a session" (seed: u64) {
+    let r = polyblood.Rng.new(seed)
+    let s = polyblood.Session.new(["5", "6"])
+    s.open(1)
+    for i in 0..4000u64 {
+        let _ = try s.apply(FRAMES[0], 1, i)
+        let _ = try s.apply(damage(FRAMES[r.below(4)], mut r), 1, i)
+        let _ = try s.tokens[0].book.liquidity()
+        if s.tokens[0].sync is .Resolved { s = polyblood.Session.new(["5", "6"]); s.open(1) }
+    }
+}
+
+test "damaged metadata never stops the decoder" (seed: u64) {
+    let r = polyblood.Rng.new(seed)
+    let market = r#"{"id":"7","question":"q","outcomes":"[\"No\", \"Yes\"]","clobTokenIds":"[\"1\", \"2\"]","feeSchedule":{"exponent":1,"rate":0.05}}"#
+    for _ in 0..4000u64 {
+        let raw = damage(market, mut r)
+        match try polyblood.Market.decode(raw) { .Ok(m) => { let _ = m.fees() }, .Err(_) => () }
+        let _ = try polyblood.MarketPage.decode(raw)
+        let _ = try polyblood.EventPage.decode(raw)
+    }
+}
+
+test "damaged captures never stop a replay" (seed: u64) {
+    let r = polyblood.Rng.new(seed)
+    let lines = polyblood.synthetic_capture(polyblood.SyntheticShape { levels: 3, messages: 4 }, "t")?
+    for _ in 0..400u64 {
+        let hit = r.below(lines.len())
+        let play = polyblood.Replay.new()
+        for i in 0..lines.len() {
+            let fed = if i == hit { try play.feed(damage(lines[i], mut r)) } else { try play.feed(lines[i]) }
+            if fed is .Err(_) { break }
+        }
+    }
+}
+
+test "the largest sequence numbers are handled" {
+    let s = polyblood.Session.new(["5"])
+    s.open(1)
+    let _ = s.apply(FRAMES[0].replace("\"seq\":41", "\"seq\":18446744073709551615"), 1, 1)?
+    let _ = s.apply(FRAMES[1].replace("\"seq\":42", "\"seq\":18446744073709551615"), 1, 2)?
+    assert s.is_live() && s.tokens[0].stats.duplicates == 1
+}

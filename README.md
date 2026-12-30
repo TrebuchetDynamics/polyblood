@@ -17,7 +17,7 @@ anywhere in it.
 
 ## Install
 
-Linux x86-64 with glibc 2.34 or newer (Ubuntu 22.04, Debian 12, Fedora 35) and an AVX2-class CPU:
+Linux x86-64 with glibc 2.36 or newer (Debian 12, Ubuntu 24.04, Fedora 37) and an AVX2-class CPU:
 
 ```sh
 curl -fLO https://github.com/TrebuchetDynamics/polyblood/releases/download/v0.1.0/polyblood-v0.1.0-linux-x86_64.tar.gz

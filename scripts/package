@@ -8,7 +8,10 @@ ver=$(build/polyblood --version)
 name="polyblood-v$ver-linux-x86_64"
 stage="build/$name"
 mkdir -p dist "$stage"
-cp build/polyblood README.md LICENSE CHANGELOG.md THIRD_PARTY_NOTICES.md capabilities.json "$stage/"
+cp -R build/polyblood README.md LICENSE CHANGELOG.md THIRD_PARTY_NOTICES.md capabilities.json licenses "$stage/"
+# The documents promise glibc 2.36, the first with packed relocations. A newer symbol would break that.
+newest=$(objdump -T build/polyblood | grep -o 'GLIBC_2\.[0-9]*' | sort -uV | tail -1)
+[ "$(printf '%s\n' "$newest" GLIBC_2.36 | sort -V | tail -1)" = GLIBC_2.36 ] || { echo "the program needs $newest" >&2; exit 1; }
 # Fixed owner, order and time, so the same inputs give the same archive.
 tar --sort=name --owner=0 --group=0 --numeric-owner --mtime="@$(git log -1 --format=%ct)" -C build -cf - "$name" | gzip -n -9 > "dist/$name.tar.gz"
 (cd dist && sha256sum "$name.tar.gz" > "$name.tar.gz.sha256")

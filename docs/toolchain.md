@@ -15,5 +15,5 @@ To upgrade: change `toolchain` in `workspace.blood` and the version and checksum
 `scripts/bootstrap`, run `scripts/bootstrap` and `scripts/blood pkg lock`, then `scripts/check` and
 `benchmarks/compare`.
 
-The released program needs Linux x86-64 with glibc 2.34 or newer and an AVX2-class CPU. It loads no
+The released program needs Linux x86-64 with glibc 2.36 or newer and an AVX2-class CPU. It loads no
 library except libc.

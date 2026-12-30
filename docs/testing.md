@@ -6,6 +6,7 @@
 |---|---|---|
 | Unit | `*_tests.blood` beside the code | numbers, books, sequencing, link timing, decoding, rendering |
 | Property | `core/book_tests.blood`, `core/num_tests.blood` | random operations against a naive model, with shrinking |
+| Fuzz | `core/robustness_tests.blood` | damaged frames, metadata and captures never stop the program |
 | Replay | `core/replay_tests.blood` | live and replay equality, tampering |
 | Process | `tests/test_cli.py` | the built program against `tests/server.py`: outages, gaps, drops, garbage, a real pseudo-terminal, exit codes, JSON fields |
 | Documents | `tests/test_docs.py` | links, commands and options in these pages |

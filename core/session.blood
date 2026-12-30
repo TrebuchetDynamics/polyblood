@@ -331,7 +331,7 @@ priv fn next_seq(t: TokenBook, c: Change, raw: [u8]) -> Option<Sync> {
     let .Some(have) = t.plan.seq else { return .None }
     let .Some(got) = c.seq else { return .Some(.SequenceLost) }
     if t.epoch is .Some(_) && !same_epoch(t.epoch, c.epoch, raw) { return .Some(.EpochChanged) }
-    if got > have + 1 { return .Some(.Gap { expected: have + 1, got }) }
+    if got > have && got - have > 1 { return .Some(.Gap { expected: have + 1, got }) }
     .None
 }
 

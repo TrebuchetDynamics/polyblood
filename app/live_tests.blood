@@ -34,6 +34,15 @@ test "the live screen fits any window and never cuts a character in half" {
     }
 }
 
+test "a frame newer than the drawing clock is shown as current" {
+    let s = polyblood.Session.new(["5"])
+    s.open(1)
+    let _ = s.apply(BOOK, 1, 1_000_000)?
+    let l = polyblood.Link.new(polyblood.LinkConfig {})
+    let out = polyblood_cli.render(polyblood_cli.ScreenState { titles: ["t"], color: false }, s, l, 999_990, 24, 60)
+    assert out[1].contains("updated 0 ms ago")
+}
+
 test "color can be turned off entirely" {
     assert !std.text.join(screen(24, 60, false)?, "").contains("\x1b")
     assert std.text.join(screen(24, 60, true)?, "").contains("\x1b[32m")

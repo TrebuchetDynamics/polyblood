@@ -74,7 +74,7 @@ pub fn Recorder.finish(move r: Recorder, now_us: u64, s: polyblood.Session) -> R
     for t in s.tokens { resyncs += t.stats.resyncs }
     RecordingView {
         schema: SCHEMA.clone(), kind: "recording", file: path, records: lines.records(), frames, bytes,
-        elapsed_ms: now_us / 1000, drops: open - 1, resyncs,
+        elapsed_ms: now_us / 1000, drops: open.saturating_sub(1), resyncs,
     }
 }
 

@@ -101,7 +101,7 @@ pub fn follow(plan: LivePlan, titles: Vec<str>) -> LiveResult
 }
 
 priv fn past(plan: LivePlan, now_us: u64) -> bool {
-    match plan.seconds { .Some(s) => now_us >= s * 1_000_000, .None => false }
+    match plan.seconds { .Some(s) => now_us / 1_000_000 >= s, .None => false }
 }
 
 /// Writes `n` to the capture, when there is one.
@@ -193,7 +193,7 @@ pub struct ScreenState {
 pub fn ScreenState.press(mut s: ScreenState, k: Key, tokens: u64) {
     match k {
         .Up => s.scroll = s.scroll.saturating_sub(1),
-        .Down => s.scroll += 1,
+        .Down => s.scroll = std.num.min(s.scroll + 1, 10_000),
         .More => s.depth = std.num.min(s.depth + 1, 100),
         .Less => s.depth = std.num.max(s.depth.saturating_sub(1), 1),
         .Help => s.help = !s.help,
@@ -224,7 +224,8 @@ pub fn render(s: ScreenState, session: polyblood.Session, link: polyblood.Link, 
         .Live => if live { "LIVE" } else { "STALE" },
         .Awaiting => "WAITING FOR SNAPSHOT", .Resolved => "RESOLVED", _ => "OUT OF SYNC",
     }
-    let age = (now_us - t.updated_us) / 1000
+    // A frame can arrive after the drawing clock was read.
+    let age = now_us.saturating_sub(t.updated_us) / 1000
     let state = "$word  link ${link.state.label()}  updated ${if t.updated_us == 0 { "never" } else { "$age ms ago" }}"
     out.push(paint(s, if live { "32" } else { "31" }, fit(state, cols)))
     let q = t.book.liquidity(.Some(polyblood.Price.ZERO)) catch { _ => return out }

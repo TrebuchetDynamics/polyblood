@@ -38,4 +38,4 @@ jobs:
           gh run download "$GITHUB_RUN_ID" -n dist -D dist
           (cd dist && sha256sum -c ./*.sha256)
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --prerelease --title "$GITHUB_REF_NAME" \
-            --notes "See CHANGELOG.md. Linux x86-64, glibc 2.34 or newer, AVX2-class CPU. Read only; not affiliated with Polymarket."
+            --notes "See CHANGELOG.md. Linux x86-64, glibc 2.36 or newer, AVX2-class CPU. Read only; not affiliated with Polymarket."

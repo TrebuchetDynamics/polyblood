@@ -228,6 +228,26 @@ class Stream(Case):
         last = json.loads(r.stdout.splitlines()[-1])
         self.assertEqual((r.returncode, last["error"]["code"]), (3, "CONNECT"))
 
+    def test_recording_without_a_connection_ends_cleanly(self):
+        r = run("record", TOKEN, "-o", self.path("c"), "--seconds", "1", "--json", env={"POLYBLOOD_STREAM_URL": "ws://127.0.0.1:9/"})
+        d = self.doc(r, kind="recording")
+        self.assertEqual((d["frames"], d["drops"]), (0, 0))
+        self.assertEqual(run("replay", self.path("c"), "--verify").returncode, 0)
+
+    def test_absurd_numbers_do_not_crash(self):
+        big = str(2**64 - 1)
+        self.assertEqual(run("bench", "--export", self.path("s"), "--quick").returncode, 0)
+        for args in (["--until-ms", big], ["--at", big], ["--speed", big], ["--depth", big]):
+            self.assertIn(run("replay", self.path("s"), *args).returncode, (0, 2, 4), args)
+        with Server({"/book": ok(BOOK)}, lambda ws, n: (ws.wait(lambda t: t), ws.send(snapshot(2**64 - 1)), ws.cut())) as s:
+            self.assertIn(run("spread", TOKEN, "--timeout-ms", big, server=s).returncode, (0, 2))
+            self.assertIn(run("book", TOKEN, "--depth", big, server=s).returncode, (0, 2))
+            p = subprocess.Popen([BIN, "watch", TOKEN, "--plain", "--seconds", big, "--depth", big], env={**os.environ, **s.env()}, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            time.sleep(1)
+            p.send_signal(signal.SIGTERM)
+            _, err = p.communicate(timeout=5)
+            self.assertEqual(p.returncode, 130, err)
+
     def test_interrupting_a_recording_still_seals_it(self):
         def script(ws, n):
             ws.wait(lambda t: len(t) > 0)
@@ -257,6 +277,9 @@ class Stream(Case):
             ws.wait(lambda t: len(t) > 0)
             ws.send(snapshot(1))
             ws.send(change(2, "0.41", "5"))
+            for i in range(3, 6000):
+                ws.send(change(i, "0.39", str(i)))
+                time.sleep(0.0005)
             time.sleep(10)
         with Server({"/markets": ok([MARKET])}, script) as s:
             pid, fd = pty.fork()
@@ -283,6 +306,11 @@ class Stream(Case):
             out = b""
             os.write(fd, b"h")
             until(b"Up/Down scroll")
+            out, end = b"", time.time() + 1.5
+            while time.time() < end:  # stay up while changes keep arriving
+                if select.select([fd], [], [], 0.05)[0]:
+                    out += os.read(fd, 65536)
+            self.assertGreater(out.count(b"LIVE"), 10)
             out = b""
             os.write(fd, b"q")
             until(b"\x1b[?1049l")
