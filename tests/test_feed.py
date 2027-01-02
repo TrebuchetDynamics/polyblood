@@ -2,7 +2,7 @@
 
     python3 tests/test_feed.py [substring]     # needs build/polyblood
 """
-import fcntl, json, os, signal, subprocess, sys, threading, time, unittest
+import fcntl, json, os, signal, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 
 from server import OTHER, TOKEN, Server, change, snapshot
@@ -14,9 +14,9 @@ BIN = os.environ.get("POLYBLOOD_BIN", str(ROOT / "build" / "polyblood"))
 class Feed:
     """A running feed. Lines are collected as they come unless `reading` is false."""
 
-    def __init__(self, server, *args, reading=True):
+    def __init__(self, server, *args, reading=True, cwd=None):
         # As a careful parent would start it: nothing inherited but what it needs.
-        self.p = subprocess.Popen([BIN, "feed", *args], env=server.env(), stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        self.p = subprocess.Popen([BIN, "feed", *args], env=server.env(), cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         self.lines, self.times = [], []
         self.reader = threading.Thread(target=self._read, daemon=True)
         if reading:
@@ -72,6 +72,19 @@ def subscribed(ws, token=TOKEN):
 
 
 class Protocol(unittest.TestCase):
+    def test_it_writes_no_files(self):
+        def script(ws, n):
+            subscribed(ws)
+            ws.send(snapshot(1))
+            time.sleep(10)
+        with tempfile.TemporaryDirectory() as d, Server(script=script) as s, Feed(s, cwd=d) as f:
+            f.send("add", TOKEN)
+            f.wait("book", synchronized=True)
+            held = [os.readlink(f"/proc/{f.p.pid}/fd/{x}") for x in os.listdir(f"/proc/{f.p.pid}/fd")]
+            self.assertEqual([x for x in held if x.startswith("/")], [])
+            self.assertEqual(os.listdir(d), [])
+        self.assertEqual(subprocess.run([BIN, "feed", "--record", "x"], capture_output=True).returncode, 2)
+
     def test_a_book_says_everything_a_reader_needs(self):
         def script(ws, n):
             subscribed(ws)

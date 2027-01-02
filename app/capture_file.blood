@@ -1,0 +1,87 @@
+/// Reads a capture line by line, compressed or not.
+namespace polyblood_cli
+
+priv const MAX_LINE: u64 = 16_777_216
+priv const READ_BYTES: u64 = 262_144
+
+/// Lines of a file. Compression is recognised by its first two bytes, never by the file name.
+pub linear struct CaptureFile {
+    priv fd: std.os.Fd,
+    priv path: str,
+    priv gunzip: Option<std.compress.gzip.Decoder>,
+    /// Bytes as read from the disk.
+    priv raw: std.bytes.Bytes,
+    /// Text not handed out yet, and how much of it is known to hold no line end.
+    priv text: std.bytes.Bytes,
+    priv scanned: u64,
+    priv started: bool,
+    priv ended: bool,
+}
+
+pub fn CaptureFile.open(path: str) -> CaptureFile needs { std.sys.Fs } fails { Failure } {
+    CaptureFile {
+        fd: open_file(path, .Read)?, path: path.clone(), gunzip: .None, raw: std.bytes.Bytes.new(), text: std.bytes.Bytes.new(),
+        scanned: 0, started: false, ended: false,
+    }
+}
+
+pub fn CaptureFile.close(move f: CaptureFile) needs { std.sys.Fs } {
+    let CaptureFile { fd, .. } = move f
+    std.sys.close_quiet(move fd)
+}
+
+/// The next line without its line end, or `.None` after the last. A compressed file that was cut
+/// short ends where its data ends; the missing `end` line then shows that it is incomplete.
+/// `record` only names the place in a failure.
+pub fn CaptureFile.next(mut f: CaptureFile, record: u64) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Failure } {
+    loop {
+        let have = f.text.view_of()
+        let n = f.scanned
+        while n < have.len() && have[n] != '\n' { n += 1 }
+        if n < have.len() || (f.ended && n > 0) {
+            let line: Vec<u8> = Vec.with_capacity(n)
+            line.push_bytes(have[0..n])
+            f.text.consume(std.num.min(n + 1, have.len()))
+            f.scanned = 0
+            return .Some(line)
+        }
+        if f.ended { return .None }
+        f.scanned = n
+        if n > MAX_LINE { fail bad("Record $record is longer than $MAX_LINE bytes.") }
+        f.fill(record)?
+    }
+}
+
+priv fn bad(message: str) -> Failure { Failure { code: "CAPTURE", message: message.clone(), retryable: false, exit: EXIT_PROTOCOL } }
+
+priv fn CaptureFile.fill(mut f: CaptureFile, record: u64) needs { std.sys.Fs } fails { Failure } {
+    f.raw.clear()
+    // Two bytes decide, and a pipe may deliver them one at a time.
+    loop {
+        let got = std.sys.Fs.read_some(f.fd, mut f.raw) catch { e => fail Failure.of_file(std.sys.IoError { kind: e.kind, path: f.path.clone() }) }
+        if got == 0 { f.ended = true; break }
+        if f.started || f.raw.len() >= 2 { break }
+    }
+    let raw = f.raw.view_of()
+    if !f.started {
+        f.started = true
+        if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
+            f.gunzip = .Some(std.compress.gzip.Decoder.with_options(std.compress.gzip.Options { max_out: std.u64.MAX }))
+        }
+    }
+    let .Some(d) = std.mem.replace(mut f.gunzip, .None) else { f.text.push_bytes(raw); return }
+    let out: Vec<u8> = []
+    let fed: Result<(), std.compress.gzip.Error> = try {
+        let at: u64 = 0
+        loop {
+            let (used, made) = d.push_bounded(raw[at..raw.len()], READ_BYTES, mut out)?
+            at += used
+            if at >= raw.len() && made < READ_BYTES { break }
+            // A line longer than the limit is refused before a small file can fill the memory.
+            if out.len() > MAX_LINE + READ_BYTES { break }
+        }
+    }
+    f.gunzip = .Some(d)
+    f.text.push_bytes(out)
+    match fed { .Ok(_) => (), .Err(_) => fail bad("The compressed data is damaged after record ${record.saturating_sub(1)}.") }
+}

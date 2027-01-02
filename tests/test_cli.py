@@ -2,7 +2,7 @@
 
     python3 tests/test_cli.py            # needs build/polyblood
 """
-import concurrent.futures, fcntl, json, os, pty, select, signal, struct, subprocess, sys, tempfile, termios, time, unittest
+import concurrent.futures, fcntl, glob, gzip, json, os, pty, select, signal, struct, subprocess, sys, tempfile, termios, time, unittest
 from pathlib import Path
 
 from server import OTHER, TOKEN, Server, change, snapshot
@@ -365,6 +365,170 @@ class Captures(Case):
         self.assertEqual([r["group"] for r in d["results"]], ["orderbook", "decode", "estimate", "pipeline", "replay"])
         self.assertEqual(len({r["digest"] for r in d["results"] if "digest" in r}), 1)
         self.assertEqual(run("bench", "nope").returncode, 2)
+
+
+def wide(text, size):
+    """The same frame, made `size` bytes longer by a field nobody reads. Random, so it hardly compresses."""
+    return text[:-1] + ',"hash":"' + os.urandom(size // 2).hex() + '"}'
+
+
+class Recordings(Case):
+    """Limits, parts and compression of `record`."""
+
+    def stream(self, count=320, size=10_000, pause=0.0):
+        """Two books, one of which loses its place half way, then a reconnect."""
+        def script(ws, n):
+            ws.wait(lambda t: len(t) > 0)
+            ws.send(snapshot(10, epoch=f"e{n}"))
+            ws.send(snapshot(10, epoch=f"e{n}", token=OTHER))
+            for i in range(count):
+                # The second book misses a number in the middle and gets no new snapshot.
+                ws.send(wide(change(11 + i, "0.41", str(i + 1), epoch=f"e{n}"), size))
+                if i < 50 or i == 150:
+                    ws.send(change(11 + i, "0.42", str(i + 1), epoch=f"e{n}", token=OTHER))
+                time.sleep(pause)
+            time.sleep(0.2 if n == 1 else 10)
+            ws.cut()
+        return Server(script=script)
+
+    def record(self, server, name, *flags, seconds="3", code=0):
+        r = run("record", TOKEN, OTHER, "-o", self.path(name), "--seconds", seconds, "--json", *flags, server=server, timeout=40)
+        return self.doc(r, code, "recording")
+
+    def verify(self, path, code=0):
+        r = run("replay", path, "--verify", "--json")
+        self.assertEqual(r.returncode, code, r.stdout)
+        return json.loads(r.stdout)
+
+    def text(self, path):
+        return [json.loads(x) for x in (gzip.open if path.endswith(".gz") else open)(path, "rt")]
+
+    def check_parts(self, d):
+        """Each part stands alone, and begins with exactly the books the one before it sealed."""
+        self.assertGreaterEqual(len(d["files"]), 3)
+        self.assertEqual(sorted(glob.glob(self.path("*"))), d["files"])
+        self.assertEqual(sum(os.path.getsize(x) for x in d["files"]), d["bytes"])
+        with tempfile.TemporaryDirectory() as alone:
+            frames = records = 0
+            before = None
+            for i, path in enumerate(d["files"]):
+                copy = os.path.join(alone, os.path.basename(path))
+                with open(path, "rb") as src, open(copy, "wb") as dst:
+                    dst.write(src.read())
+                v = self.verify(copy)
+                self.assertTrue(v["verified"])
+                os.remove(copy)
+                lines = self.text(path)
+                self.assertEqual(lines[0]["part"], i + 1)
+                frames += v["frames"]
+                records += v["records"]
+                if before:
+                    marks = [x for x in lines if x["kind"] == "checkpoint"]
+                    self.assertEqual(lines[1:3], marks)
+                    start = self.doc(run("replay", path, "--at", "2", "--depth", "1000", "--json"))
+                    self.assertEqual([b["synchronized"] for b in start["books"]], [b["live"] for b in before])
+                    self.assertEqual([b["seq"] for b in start["books"]], [b["seq"] for b in before])
+                    self.assertEqual([(b["bid_levels"], b["ask_levels"]) for b in start["books"]], [(b["bids"], b["asks"]) for b in before])
+                before = lines[-1]["books"]
+            self.assertEqual((frames, records), (d["frames"], d["records"]))
+
+    def test_every_part_replays_alone(self):
+        with self.stream() as s:
+            d = self.record(s, "c.ndjson", "--rotate-mb", "1")
+        self.assertEqual((os.path.basename(d["file"]), d["file"], d["stopped"]), ("c.0001.ndjson", d["files"][0], "finished"))
+        self.assertGreaterEqual(d["drops"], 1)
+        self.check_parts(d)
+        for path in d["files"][:-1]:
+            self.assertLess(os.path.getsize(path), 1_100_000)
+        # One of the parts began while the second book was out of step.
+        standings = [x["standing"] for p in d["files"] for x in self.text(p) if x["kind"] == "checkpoint"]
+        self.assertEqual(set(standings), {"live", "waiting"})
+
+    def test_every_compressed_part_replays_alone(self):
+        with self.stream(count=700) as s:
+            d = self.record(s, "c.ndjson.gz", "--rotate-mb", "1")
+        self.assertTrue(all(x.endswith(".ndjson.gz") for x in d["files"]))
+        self.check_parts(d)
+        size = sum(len(gzip.open(x).read()) for x in d["files"])
+        self.assertLess(d["bytes"] * 1.5, size)
+
+    def test_compression_is_recognised_without_the_name(self):
+        with self.stream(count=20) as s:
+            d = self.record(s, "c.gz", seconds="1")
+        os.rename(d["file"], self.path("plain.ndjson"))
+        self.assertTrue(self.verify(self.path("plain.ndjson"))["verified"])
+
+    def test_the_size_limit_seals_the_recording(self):
+        for name, flags in (("a.ndjson", []), ("b.ndjson", ["--rotate-mb", "1"]), ("c.ndjson.gz", [])):
+            with self.stream(count=900) as s:
+                d = self.record(s, name, "--max-mb", "2", *flags, seconds="15", code=5)
+            self.assertEqual(d["stopped"], "size_limit")
+            self.assertLess(d["elapsed_ms"], 14_000)
+            self.assertGreaterEqual(d["bytes"], 2_000_000)
+            # Past the limit by at most one frame, or one compressed block, and the seals.
+            self.assertLess(d["bytes"], 2_000_000 + (700_000 if name.endswith("gz") else 30_000))
+            for path in d["files"]:
+                self.assertTrue(self.verify(path)["verified"])
+
+    def test_a_nearly_full_disk_refuses_to_start(self):
+        r = run("record", TOKEN, "-o", self.path("c"), "--min-free-mb", str(10**12), "--json")
+        self.assertEqual(self.doc(r, 5, "error")["error"]["code"], "LOW_DISK")
+        self.assertEqual(os.listdir(self.dir.name), [])
+
+    @unittest.skipUnless(os.path.isdir("/dev/shm") and os.statvfs("/dev/shm").f_bavail * os.statvfs("/dev/shm").f_frsize > 600_000_000, "needs 600 MB in /dev/shm")
+    def test_a_disk_that_fills_up_seals_the_recording(self):
+        with tempfile.TemporaryDirectory(dir="/dev/shm") as d, self.stream(count=5, pause=0.1) as s:
+            v = os.statvfs(d)
+            floor = v.f_bavail * v.f_frsize // 1_000_000 - 200
+            p = subprocess.Popen([BIN, "record", TOKEN, OTHER, "-o", d + "/c.ndjson", "--min-free-mb", str(floor), "--seconds", "15", "--json"],
+                                 env={**os.environ, **s.env()}, stdout=subprocess.PIPE, text=True)
+            time.sleep(1.5)
+            self.assertIsNone(p.poll())
+            with open(d + "/ballast", "wb") as f:
+                os.posix_fallocate(f.fileno(), 0, 400_000_000)
+            out, _ = p.communicate(timeout=10)
+            self.assertEqual((p.returncode, json.loads(out)["stopped"]), (5, "low_disk"))
+            self.assertTrue(self.verify(d + "/c.ndjson")["verified"])
+
+    def test_parts_never_replace_a_file(self):
+        with open(self.path("c.0002.ndjson"), "w") as f:
+            f.write("mine")
+        with self.stream() as s:
+            r = run("record", TOKEN, OTHER, "-o", self.path("c.ndjson"), "--seconds", "5", "--json", "--rotate-mb", "1", server=s)
+        self.assertEqual(self.doc(r, 5, "error")["error"]["code"], "FILE")
+        self.assertEqual(open(self.path("c.0002.ndjson")).read(), "mine")
+        self.assertTrue(self.verify(self.path("c.0001.ndjson"))["verified"])
+
+    def test_a_crash_costs_only_the_end_of_a_compressed_part(self):
+        with self.stream(count=900) as s:
+            p = subprocess.Popen([BIN, "record", TOKEN, OTHER, "-o", self.path("c.gz")], env={**os.environ, **s.env()}, stderr=subprocess.DEVNULL)
+            end = time.time() + 10
+            while time.time() < end and not (os.path.exists(self.path("c.gz")) and os.path.getsize(self.path("c.gz")) > 1_500_000):
+                time.sleep(0.02)
+            p.kill()
+            p.wait()
+        self.verify(self.path("c.gz"), code=4)
+        d = self.doc(run("replay", self.path("c.gz"), "--allow-partial", "--json"))
+        self.assertEqual((d["complete"], d["verified"]), (False, False))
+        self.assertGreater(d["frames"], 200)
+
+    def test_damaged_compression_is_found(self):
+        with self.stream(count=300) as s:
+            self.record(s, "c.gz", seconds="2")
+        raw = open(self.path("c.gz"), "rb").read()
+        for name, data in (("cut", raw[:len(raw) // 2]), ("flip", raw[:5000] + bytes([raw[5000] ^ 255]) + raw[5001:]),
+                           ("tail", raw + b"more"), ("magic", raw[:2]), ("none", b"")):
+            with open(self.path(name), "wb") as f:
+                f.write(data)
+            r = run("replay", self.path(name), "--verify", "--json")
+            self.assertEqual((r.returncode, json.loads(r.stdout)["error"]["code"]), (4, "CAPTURE"), name)
+
+    def test_watch_obeys_the_same_limits(self):
+        with self.stream(count=900) as s:
+            r = run("watch", TOKEN, OTHER, "--json", "--seconds", "15", "--record", self.path("c.ndjson.gz"), "--max-mb", "1", server=s)
+        self.assertEqual(r.returncode, 5, r.stderr)
+        self.assertIn("size limit", r.stderr)
+        self.assertTrue(self.verify(self.path("c.ndjson.gz"))["verified"])
 
 
 def flat(suite):

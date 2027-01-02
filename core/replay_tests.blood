@@ -15,7 +15,7 @@ priv fn capture() -> Vec<str> {
     let tokens: Vec<str> = [T.clone()]
     let s = polyblood.Session.new(tokens)
     let w = polyblood.CaptureWriter.new()
-    let out: Vec<str> = [polyblood.CaptureWriter.header("test", "2026-01-01T00:00:00Z", "synthetic", tokens)]
+    let out: Vec<str> = [polyblood.CaptureWriter.header("test", "2026-01-01T00:00:00Z", "synthetic", tokens, .None)]
     s.open(1)
     out.push(w.open(1, 0))
     let frames: Vec<str> = [snap(5), change(6, 7), "PONG", "broken", change(8, 9)]
@@ -96,7 +96,7 @@ test "a capture that ends while disconnected seals its books as not live" {
     let tokens: Vec<str> = [T.clone()]
     let s = polyblood.Session.new(tokens)
     let w = polyblood.CaptureWriter.new()
-    let lines: Vec<str> = [polyblood.CaptureWriter.header("test", "2026-01-01T00:00:00Z", "synthetic", tokens)]
+    let lines: Vec<str> = [polyblood.CaptureWriter.header("test", "2026-01-01T00:00:00Z", "synthetic", tokens, .None)]
     s.open(1)
     lines.push(w.open(1, 0))
     lines.push(w.frame(1, 1, snap(5)))
@@ -106,4 +106,75 @@ test "a capture that ends while disconnected seals its books as not live" {
     lines.push(w.end(3, s))
     let r = play(lines)?
     assert !r.session.is_live() && r.session.tokens[0].book.count(.Bid) == 1
+}
+
+priv const U: str = "444444444444444444444444444444444444"
+
+/// A session with one live, numbered book and one that waits after a gap.
+priv fn half_live() -> polyblood.Session {
+    let s = polyblood.Session.new([T.clone(), U.clone()])
+    s.open(3)
+    let first = snap(5)
+    let _ = try s.apply("{${first[1..first.len() - 1]},\"tick_size\":\"0.01\"}", 3, 1)
+    let _ = try s.apply(first.replace(T, U), 3, 1)
+    let _ = try s.apply(change(6, 7), 3, 2)
+    let _ = try s.apply(change(9, 7).replace(T, U), 3, 2)
+    s
+}
+
+/// A later part: checkpoints, one more change, a reconnect, and the seals.
+priv fn second_part() -> Vec<str> {
+    let s = half_live()
+    let w = polyblood.CaptureWriter.new()
+    let out: Vec<str> = [polyblood.CaptureWriter.header("test", "2026-01-01T00:00:00Z", "synthetic", [T.clone(), U.clone()], .Some(2))]
+    for i in 0..2 { out.push(w.checkpoint(s, i)) }
+    out.push(w.frame(3, 5, change(7, 9)))
+    let _ = try s.apply(change(7, 9), 3, 5)
+    out.push(w.drop(3, 6, "RemoteClosed"))
+    s.disconnect()
+    out.push(w.open(4, 7))
+    s.open(4)
+    out.push(w.frame(4, 8, snap(1)))
+    let _ = try s.apply(snap(1), 4, 8)
+    out.push(w.end(9, s))
+    out
+}
+
+test "a later part replays alone from its checkpoints" {
+    let was = half_live()
+    assert was.tokens[0].sync is .Live && was.tokens[1].sync is .Gap { .. }
+    let lines = second_part()
+    let r = polyblood.Replay.new()
+    for i in 0..3 { let _ = r.feed(lines[i])? }
+    for i in 0..2 {
+        assert r.session.tokens[i].book.digest() == was.tokens[i].book.digest()
+        assert r.session.tokens[i].seq == was.tokens[i].seq && r.session.tokens[i].epoch == was.tokens[i].epoch
+        assert r.session.tokens[i].tick == was.tokens[i].tick
+    }
+    assert r.session.tokens[0].sync is .Live && r.session.tokens[1].sync is .Awaiting
+    assert r.session.stats.frames == 0
+    let whole = play(lines)?
+    assert whole.record == 7 && whole.session.stats.frames == 2
+}
+
+test "a part with a missing, repeated, late or altered checkpoint is refused" {
+    let good = second_part()
+    let w = polyblood.CaptureWriter.new()
+    let s = half_live()
+    let one = w.checkpoint(s, 0)
+    let again = w.checkpoint(s, 0)
+    let missing: Vec<str> = [good[0].clone(), one.clone(), w.frame(3, 5, change(7, 9)).replace("\"record\":3", "\"record\":2")]
+    assert fault_of(missing) == .Some(.BadCheckpoint)
+    assert fault_of([good[0].clone(), one.clone(), again]) == .Some(.BadCheckpoint)
+    let late = polyblood.CaptureWriter.new()
+    assert fault_of([good[0].clone(), late.open(1, 0), late.checkpoint(s, 0)]) == .Some(.BadCheckpoint)
+    for (from, to) in [("\"standing\":\"live\"", "\"standing\":\"fine\""), ("0.5", "1.5"), (T, "55")] {
+        // The header names the same tokens, so only the checkpoint changes here.
+        assert fault_of([good[0].clone(), one.replace(from, to)]) == .Some(.BadCheckpoint)
+    }
+    // A change to a size is well formed, so the seal has to find it.
+    let altered = good.clone()
+    altered[2] = altered[2].replace("\\\"size\\\":\\\"10\\\"", "\\\"size\\\":\\\"11\\\"")
+    assert altered[2] != good[2]
+    assert fault_of(altered) is .Some(polyblood.ReplayFault.SealMismatch { .. })
 }

@@ -1,0 +1,23 @@
+/// Free disk space, which Blood's standard library does not report.
+namespace polyblood_cli
+
+/// The one C function this package calls itself.
+pub extern service DiskSys {
+    fn fstatvfs(fd: i32, @ptr mut out: [u8]) -> i32 fails { std.os.Errno } = "fstatvfs"
+}
+
+/// Bytes an ordinary user can still write to the disk that holds `fd`.
+///
+/// The offsets are those of `struct statvfs` on 64-bit Linux, the only platform released: the
+/// fragment size is at 8 and the blocks available to users at 32, both eight bytes.
+pub fn free_bytes(fd: std.os.Fd) -> u64 needs { DiskSys } fails { std.sys.IoError } {
+    let raw: [u8; 256] = [0; 256]
+    let _ = DiskSys.fstatvfs(fd.borrow().raw_fd(), mut raw) catch { e => fail std.sys.io_of(e.code, "") }
+    u64_at(raw, 8).saturating_mul(u64_at(raw, 32))
+}
+
+priv fn u64_at(raw: [u8], at: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0..8 { out |= raw[at + i].to_u64() << (8 * i) }
+    out
+}

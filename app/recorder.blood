@@ -1,85 +1,228 @@
-/// Writes a capture beside a live feed.
+/// Writes a capture beside a live feed, within limits, and in parts when asked.
 namespace polyblood_cli
+
+/// Where to record, and when to stop.
+pub struct RecordPlan {
+    /// The file, or the pattern for the parts. A name ending in `.gz` is compressed.
+    pub path: str,
+    /// Bytes on disk over all parts; zero means no limit.
+    pub max_bytes: u64,
+    /// Bytes on disk before the next part begins; zero keeps one file.
+    pub part_bytes: u64,
+    /// Bytes that must stay free on the disk; zero means no limit.
+    pub min_free: u64,
+}
+
+/// Why a recording had to stop on its own.
+@derive(Copy, Eq, Show)
+pub enum Halt { SizeLimit, LowDisk }
+
+/// Compressed data waits here until it is worth compressing, and never longer than this.
+priv const GZIP_BYTES: u64 = 1_048_576
+priv const GZIP_US: u64 = 5_000_000
 
 pub linear struct Recorder {
     priv fd: std.os.Fd,
+    priv plan: RecordPlan,
+    priv source: str,
+    priv tokens: Vec<str>,
     priv lines: polyblood.CaptureWriter,
     /// The generation of the last `open` line; failed connection attempts are not recorded.
     priv open: u64,
-    priv path: str,
+    /// Files so far, the current one last.
+    priv files: Vec<str>,
+    /// When the current part began.
+    priv base_us: u64,
+    /// Bytes on disk in the current part, and how many of them its checkpoints took.
+    priv part: u64,
+    priv opening: u64,
+    /// Lines of a compressed part that are not on disk yet.
+    priv waiting: std.bytes.Bytes,
+    priv squeeze: std.compress.deflate.CompressScratch,
+    priv flushed_us: u64,
+    priv checked_us: u64,
+    /// Records in finished parts.
+    priv records: u64,
     pub frames: u64,
     pub bytes: u64,
 }
 
 @derive(std.Json)
 pub struct RecordingView {
-    pub schema: str, pub kind: str, pub file: str,
+    pub schema: str, pub kind: str, pub file: str, pub files: Vec<str>,
+    /// `finished`, `interrupted`, `gave_up`, `size_limit` or `low_disk`.
+    pub stopped: str,
     pub records: u64, pub frames: u64, pub bytes: u64, pub elapsed_ms: u64, pub drops: u64, pub resyncs: u64,
 }
 
-/// Creates `path`, which must not exist yet, and writes the header.
-pub fn Recorder.create(path: str, source: str, tokens: Vec<str>) -> Recorder needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+/// `path` with a four-digit part number before its extension: `a.ndjson.gz` becomes `a.0001.ndjson.gz`.
+pub fn part_path(path: str, part: u64) -> str {
+    let stem = if path.ends_with(".gz") { path.len() - 3 } else { path.len() }
+    let raw = std.bytes.of_str(path)
+    let dot = stem
+    let i = stem
+    while i > 0 && raw[i - 1] != '/' {
+        i -= 1
+        // A leading dot names a hidden file, not an extension.
+        if raw[i] == '.' && i > 0 && raw[i - 1] != '/' { dot = i; break }
+    }
+    let digits = "$part"
+    while digits.len() < 4 { digits = "0$digits" }
+    "${path[0..dot]}.$digits${path[dot..path.len()]}"
+}
+
+/// Creates the first file, which must not exist yet, and writes its header.
+pub fn Recorder.create(plan: RecordPlan, source: str, tokens: Vec<str>) -> Recorder needs { std.sys.Fs, std.sys.Clock, DiskSys } fails { Failure } {
+    let path = if plan.part_bytes > 0 { part_path(plan.path, 1) } else { plan.path.clone() }
     let fd = open_file(path, .CreateNew)?
-    let r = Recorder { fd, lines: polyblood.CaptureWriter.new(), open: 0, path: path.clone(), frames: 0, bytes: 0 }
-    let started = std.time.format_rfc3339(std.sys.Clock.wall())
-    match try r.write(polyblood.CaptureWriter.header(polyblood_net.VERSION, started, source, tokens)) {
+    let r = Recorder {
+        fd, plan: RecordPlan { path: plan.path.clone(), max_bytes: plan.max_bytes, part_bytes: plan.part_bytes, min_free: plan.min_free },
+        source: source.clone(), tokens: tokens.clone(), lines: polyblood.CaptureWriter.new(), open: 0, files: [path.clone()],
+        base_us: 0, part: 0, opening: 0, waiting: std.bytes.Bytes.new(), squeeze: std.compress.deflate.CompressScratch.new(),
+        flushed_us: 0, checked_us: 0, records: 0, frames: 0, bytes: 0,
+    }
+    let ready: Result<(), Failure> = try {
+        if r.is_low()? {
+            fail Failure { code: "LOW_DISK", message: "Less than ${plan.min_free / 1_000_000} MB is free on that disk. Free some space or lower --min-free-mb.", retryable: false, exit: EXIT_FILE }
+        }
+        r.begin()?
+    }
+    match ready {
         .Ok(_) => r,
-        .Err(e) => { r.abandon(); fail e.clone() }
+        .Err(e) => {
+            r.abandon()
+            // This call created the file and nothing of value is in it.
+            let _ = try std.sys.Fs.remove(path)
+            fail e.clone()
+        }
     }
 }
 
-priv fn Recorder.write(mut r: Recorder, line: str) needs { std.sys.Fs } fails { Failure } {
-    file(try std.sys.Fs.write_all(r.fd, line))?
-    r.bytes += line.len()
+priv fn Recorder.begin(mut r: Recorder) needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    let part: Option<u64> = if r.plan.part_bytes > 0 { .Some(r.files.len()) } else { .None }
+    let started = std.time.format_rfc3339(std.sys.Clock.wall())
+    r.write(polyblood.CaptureWriter.header(polyblood_net.VERSION, started, r.source, r.tokens, part))?
 }
 
-/// Records one feed event. `now_us` is the time the session used for it.
-pub fn Recorder.note(mut r: Recorder, n: polyblood_net.Notice, now_us: u64) needs { std.sys.Fs } fails { Failure } {
+priv fn Recorder.is_low(r: Recorder) -> bool needs { DiskSys } fails { Failure } {
+    r.plan.min_free > 0 && file(try free_bytes(r.fd))? < r.plan.min_free
+}
+
+priv fn Recorder.write(mut r: Recorder, line: str) needs { std.sys.Fs } fails { Failure } {
+    if r.plan.path.ends_with(".gz") {
+        r.waiting.push_str(line)
+        if r.waiting.len() >= GZIP_BYTES { r.flush()? }
+        return
+    }
+    r.put(std.bytes.of_str(line))?
+}
+
+priv fn Recorder.put(mut r: Recorder, bytes: [u8]) needs { std.sys.Fs } fails { Failure } {
+    file(try std.sys.Fs.write_all(r.fd, bytes))?
+    r.part += bytes.len()
+    r.bytes += bytes.len()
+}
+
+/// Compresses what is waiting as one gzip member. Members are independent, so a crash costs at
+/// most the last one, and any gzip tool reads the file whole.
+priv fn Recorder.flush(mut r: Recorder) needs { std.sys.Fs } fails { Failure } {
+    if r.waiting.is_empty() { return }
+    let out: Vec<u8> = []
+    let _ = std.compress.gzip.compress_with_scratch_into(r.waiting.view_of(), mut r.squeeze, mut out)
+    r.waiting.clear()
+    r.put(out)?
+}
+
+/// Records one feed event and does what the limits call for. `now_us` is the time the session used
+/// for the event, and `s` is that session after it. Says when the recording has to stop.
+pub fn Recorder.note(mut r: Recorder, n: polyblood_net.Notice, now_us: u64, s: polyblood.Session) -> Option<Halt>
+    needs { std.sys.Fs, std.sys.Clock, DiskSys } fails { Failure } {
+    let at = now_us.saturating_sub(r.base_us)
     match n {
         .Opened { generation } => {
             r.open = generation
-            let line = r.lines.open(generation, now_us)
+            let line = r.lines.open(generation, at)
             r.write(line)?
         }
         .Frame { payload, .. } => {
-            let line = r.lines.frame(r.open, now_us, payload)
+            let line = r.lines.frame(r.open, at, payload)
             r.write(line)?
             r.frames += 1
         }
         .Resync { token } => {
-            let line = r.lines.resync(r.open, now_us, token)
+            let line = r.lines.resync(r.open, at, token)
             r.write(line)?
         }
         .Dropped { generation, reason, .. } => {
             if generation == r.open {
-                let line = r.lines.drop(generation, now_us, reason.label())
+                let line = r.lines.drop(generation, at, reason.label())
                 r.write(line)?
             }
         }
         .Idle | .Stopped => (),
     }
+    if now_us.saturating_sub(r.flushed_us) >= GZIP_US {
+        r.flushed_us = now_us
+        r.flush()?
+    }
+    if now_us.saturating_sub(r.checked_us) >= 1_000_000 {
+        r.checked_us = now_us
+        if r.is_low()? { return .Some(.LowDisk) }
+    }
+    if r.plan.max_bytes > 0 && r.bytes >= r.plan.max_bytes { return .Some(.SizeLimit) }
+    // Checkpoints larger than the part size would otherwise start a new part at every frame.
+    if r.plan.part_bytes > 0 && r.part >= std.num.max(r.plan.part_bytes, r.opening.saturating_mul(2)) { r.rotate(now_us, s)? }
+    .None
 }
 
-/// Seals every book, syncs the file to disk and closes it.
-pub fn Recorder.finish(move r: Recorder, now_us: u64, s: polyblood.Session) -> RecordingView needs { std.sys.Fs } fails { Failure } {
-    let line = r.lines.end(now_us, s)
-    let wrote = try r.write(line)
-    let Recorder { fd, lines, open, path, frames, bytes } = move r
-    let synced = try std.sys.Fs.sync(fd, .Ordered)
+/// Seals the current part and continues in a new one that holds every book as it is now.
+priv fn Recorder.rotate(mut r: Recorder, now_us: u64, s: polyblood.Session) needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+    r.seal(now_us, s)?
+    let path = part_path(r.plan.path, r.files.len() + 1)
+    let next = open_file(path, .CreateNew)?
+    let old = std.mem.replace(mut r.fd, move next)
+    let closed = try std.sys.Fs.close(move old)
+    file(closed)?
+    r.files.push(path)
+    r.records += r.lines.records()
+    r.lines = polyblood.CaptureWriter.new()
+    r.base_us = now_us
+    r.part = 0
+    r.begin()?
+    for i in 0..s.tokens.len() {
+        let line = r.lines.checkpoint(s, i)
+        r.write(line)?
+    }
+    // On disk at once: until then the new part could not stand on its own.
+    r.flush()?
+    r.opening = r.part
+}
+
+/// Writes the seals and makes the current part durable.
+priv fn Recorder.seal(mut r: Recorder, now_us: u64, s: polyblood.Session) needs { std.sys.Fs } fails { Failure } {
+    let line = r.lines.end(now_us.saturating_sub(r.base_us), s)
+    r.write(line)?
+    r.flush()?
+    file(try std.sys.Fs.sync(r.fd, .Ordered))?
+}
+
+/// Seals the last part and closes it.
+pub fn Recorder.finish(move r: Recorder, now_us: u64, s: polyblood.Session, stopped: str) -> RecordingView needs { std.sys.Fs } fails { Failure } {
+    let sealed = try r.seal(now_us, s)
+    let Recorder { fd, lines, open, files, records, frames, bytes, .. } = move r
     let closed = try std.sys.Fs.close(move fd)
-    match wrote { .Ok(_) => (), .Err(e) => fail e.clone() }
-    file(synced)?
+    match sealed { .Ok(_) => (), .Err(e) => fail e.clone() }
     file(closed)?
     let resyncs: u64 = 0
     for t in s.tokens { resyncs += t.stats.resyncs }
     RecordingView {
-        schema: SCHEMA.clone(), kind: "recording", file: path, records: lines.records(), frames, bytes,
-        elapsed_ms: now_us / 1000, drops: open.saturating_sub(1), resyncs,
+        schema: SCHEMA.clone(), kind: "recording", file: files[0].clone(), files, stopped: stopped.clone(),
+        records: records + lines.records(), frames, bytes, elapsed_ms: now_us / 1000, drops: open.saturating_sub(1), resyncs,
     }
 }
 
 /// Closes the file without sealing it, after a failure that is already being reported.
 pub fn Recorder.abandon(move r: Recorder) needs { std.sys.Fs } {
-    let Recorder { fd, lines: _, open: _, path: _, frames: _, bytes: _ } = move r
+    let Recorder { fd, .. } = move r
     std.sys.close_quiet(move fd)
 }

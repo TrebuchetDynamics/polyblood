@@ -1,0 +1,11 @@
+namespace polyblood_cli.recorder_tests
+
+test "a part number goes before the extension" {
+    for (path, want) in [
+        ("a.ndjson", "a.0002.ndjson"), ("a.ndjson.gz", "a.0002.ndjson.gz"), ("a.gz", "a.0002.gz"), ("a", "a.0002"),
+        ("x.y/a", "x.y/a.0002"), ("x.y/a.b.c", "x.y/a.b.0002.c"), (".hidden", ".hidden.0002"), ("d/.hidden.gz", "d/.hidden.0002.gz"),
+    ] {
+        assert polyblood_cli.part_path(path, 2) == want
+    }
+    assert polyblood_cli.part_path("a.b", 12_345) == "a.12345.b"
+}

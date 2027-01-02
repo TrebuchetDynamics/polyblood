@@ -101,7 +101,7 @@ changes a second on one thread. The same work takes about 0.3 µs in Rust with `
 
 Parsing, books, HTTP, WebSocket, JSON, the command line and the drawing are Blood. TLS is
 [AWS-LC](https://github.com/aws/aws-lc), a C library, linked statically. The live screen uses libc's
-terminal interface.
+terminal interface, and a recording asks libc for free disk space.
 
 The part that computes, `core`, declares no capabilities, so the compiler guarantees that it cannot
 touch a file, a clock or the network.

@@ -1,12 +1,19 @@
 # Changelog
 
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may change
-the library API; `polyblood.v1` JSON and `polyblood.capture.v1` files only gain fields.
+the library API; `polyblood.v1` JSON and `polyblood.capture.v1` files only gain fields
+and record kinds.
 
 ## Unreleased
 
 - `feed` streams live books to another program as `polyblood.feed.v1` lines. Tokens can change while
   it runs, and a slow reader costs old books only.
+- Recordings stop at 1 GB, or when less than 1 GB of disk is free. `--max-mb` and `--min-free-mb`
+  change that. **Before, they had no limit.**
+- `--rotate-mb` splits a recording into parts that replay and verify alone. A file name ending in
+  `.gz` compresses it, and `replay` reads both kinds. 0.1.0 cannot read `.gz` files or later parts.
+- The `recording` summary has `files` and `stopped`.
+- `CaptureWriter.header` takes a part number; `CaptureWriter.checkpoint` and `Session.restore`.
 - `Session.add` and `Session.remove`, `Feed.idle`, `Feed.add` and `Feed.remove`.
 
 ## 0.1.0

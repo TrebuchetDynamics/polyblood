@@ -77,4 +77,4 @@ the feed exits with code 5.
 ## Exit codes
 
 0 after `stop` or end of input, 130 after a signal, 2 for a command line longer than 64 KiB, 5 when
-the output is closed or stuck. The feed records nothing.
+the output is closed or stuck. The feed writes no files and has no option to.

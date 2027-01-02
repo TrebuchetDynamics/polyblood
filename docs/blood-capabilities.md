@@ -17,6 +17,8 @@ What this project needed from Blood 0.0.28, and what was observed on Linux x86-6
 | WebSocket client | VERIFIED_NATIVE | `net/feed.blood` |
 | TLS 1.3 | VERIFIED_FFI | AWS-LC through `tls.awslc` |
 | Raw terminal mode | VERIFIED_FFI | libc through `terminal` |
+| Free disk space | VERIFIED_FFI | libc's `fstatvfs`, in `app/disk.blood` |
+| Gzip, both ways | VERIFIED_NATIVE | `app/recorder.blood`, `app/capture_file.blood` |
 | Exclusive file creation and sync | VERIFIED_NATIVE | `app/recorder.blood` |
 | Signals | VERIFIED_NATIVE | `app/live.blood` |
 | Command-line parsing from types | VERIFIED_NATIVE | `app/args.blood` |
