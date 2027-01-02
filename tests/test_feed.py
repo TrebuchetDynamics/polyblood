@@ -236,6 +236,248 @@ class Pace(unittest.TestCase):
             self.assertEqual(f.p.wait(10), 5)
 
 
+class Recovery(unittest.TestCase):
+    """After any fault a book is stale until a new snapshot arrives."""
+
+    def story(self, f, token=TOKEN):
+        """What the reader was told about one token, in order: standings, and books as (sequence, stale)."""
+        out = []
+        for x in list(f.lines):
+            if x["kind"] == "status" and x["token"] in (token, None):
+                out.append(x["state"])
+            elif x["kind"] == "book" and x["token"] == token:
+                out.append((x["sequence"], x["stale"]))
+                self.assertEqual(x["stale"], not x["synchronized"])
+        return out
+
+    def assertHonest(self, f, token=TOKEN):
+        """No book claims to be current between a fault and the next `synchronized`."""
+        trusted = False
+        for x in self.story(f, token):
+            if isinstance(x, tuple):
+                self.assertEqual(x[1], not trusted, self.story(f, token))
+            elif x in ("synchronized", "stale", "disconnected", "connected", "resolved"):
+                trusted = x == "synchronized"
+
+    def until_resubscribed(self, ws, seconds=5):
+        self.assertTrue(ws.wait(lambda t: any('"operation":"subscribe"' in x for x in t), seconds))
+
+    def test_a_missed_sequence(self):
+        def script(ws, n):
+            subscribed(ws)
+            ws.send(snapshot(10))
+            ws.send(change(11, "0.41", "5"))
+            time.sleep(0.4)
+            ws.send(change(13, "0.42", "5"))
+            ws.send(change(14, "0.43", "5"))
+            self.until_resubscribed(ws)
+            time.sleep(0.6)  # upstream is slow to answer: the book has to stay stale
+            ws.send(change(15, "0.43", "5"))
+            ws.send(snapshot(20, bid="0.44"))
+            time.sleep(10)
+        with Server(script=script) as s, Feed(s) as f:
+            f.send("add", TOKEN)
+            why = f.wait("status", state="stale")
+            self.assertEqual((why["reason"], why["detail"]), ("gap", "expected 12, got 13"))
+            self.assertEqual(f.wait("book", sequence=20)["bids"][0]["price"], "0.44")
+            self.assertHonest(f)
+            self.assertEqual([x for x in self.story(f) if not isinstance(x, tuple)], ["added", "connected", "synchronized", "stale", "synchronized"])
+            self.assertEqual(len(f.all("book", stale=True)), 1)
+            self.assertEqual((s.connections, f.wait("heartbeat", resyncs=1)["drops"]), (1, 0))
+
+    def test_a_gap_in_one_token_leaves_the_others_alone(self):
+        def script(ws, n):
+            subscribed(ws, OTHER)
+            ws.send(snapshot(1))
+            ws.send(snapshot(1, OTHER))
+            ws.send(change(5, "0.42", "5"))
+            self.until_resubscribed(ws)
+            ws.send(change(2, "0.42", "7", OTHER))
+            time.sleep(10)
+        with Server(script=script) as s, Feed(s) as f:
+            f.send("add", TOKEN, OTHER)
+            f.wait("status", state="stale", token=TOKEN)
+            f.wait("book", token=OTHER, sequence=2, synchronized=True)
+            self.assertNotIn("stale", self.story(f, OTHER))
+            f.wait("heartbeat", tokens=2, synchronized=1)
+
+    def test_a_duplicate_changes_nothing(self):
+        def script(ws, n):
+            subscribed(ws)
+            ws.send(snapshot(10))
+            for x in (change(11, "0.41", "5"), change(11, "0.41", "999"), change(10, "0.41", "999"), snapshot(9, bid="0.10"), change(12, "0.42", "6")):
+                ws.send(x)
+            time.sleep(10)
+        with Server(script=script) as s, Feed(s) as f:
+            f.send("add", TOKEN)
+            b = f.wait("book", sequence=12)
+            self.assertEqual([(x["price"], x["shares"]) for x in b["bids"]], [("0.42", "6"), ("0.41", "5"), ("0.4", "100")])
+            self.assertEqual(f.all("status", state="stale"), [])
+
+    def test_a_disconnect(self):
+        def script(ws, n):
+            subscribed(ws)
+            if n == 2:
+                time.sleep(0.6)
+            # The second publisher counts from a lower number, which must not look like a duplicate.
+            ws.send(snapshot(100 if n == 1 else 5, epoch=f"e{n}", bid="0.30" if n == 1 else "0.35"))
+            time.sleep(0.5 if n == 1 else 10)
+            ws.cut()
+        with Server(script=script) as s, Feed(s) as f:
+            f.send("add", TOKEN)
+            f.wait("status", state="disconnected", reason="remote_closed", token=None)
+            b = f.wait("book", sequence=5)
+            self.assertEqual((b["bids"][0]["price"], b["generation"], b["epoch"]), ("0.35", 2, "e2"))
+            self.assertHonest(f)
+            self.assertEqual(len(f.all("book", stale=True)), 1)
+
+    def test_silence(self):
+        def script(ws, n):
+            ws.answer_pings = n > 1
+            subscribed(ws)
+            ws.send(snapshot(n))
+            time.sleep(15)
+        with Server(script=script) as s, Feed(s, "--silence-seconds", "2") as f:
+            f.send("add", TOKEN)
+            f.wait("book", sequence=1)
+            began = time.time()
+            f.wait("status", state="disconnected", reason="heartbeat_timeout")
+            self.assertLess(time.time() - began, 3.5)
+            f.wait("book", sequence=2, generation=2)
+            self.assertHonest(f)
+            # A quiet market whose pings are answered is not silence.
+            time.sleep(4)
+            self.assertEqual(s.connections, 2)
+
+    def test_a_bad_frame(self):
+        for bad in ("{nope", '{"event_type":"price_change"}', change(3, "0.4000001", "5"), change(3, "0.42", "-1")):
+            def script(ws, n):
+                subscribed(ws)
+                ws.send(snapshot(1))
+                ws.send(change(2, "0.41", "5"))
+                time.sleep(0.3)
+                ws.send(bad)
+                self.until_resubscribed(ws)
+                time.sleep(0.4)
+                ws.send(snapshot(30, bid="0.44"))
+                time.sleep(5)
+            with self.subTest(bad), Server(script=script) as s, Feed(s) as f:
+                f.send("add", TOKEN)
+                f.wait("error")
+                self.assertEqual((f.all("error")[0]["error"]["code"], f.all("error")[0]["error"]["fatal"]), ("BAD_FRAME", False))
+                # Nothing may come after the lost frame, so waiting for a gap is not enough.
+                f.wait("status", state="stale", reason="bad_frame")
+                f.wait("book", sequence=30)
+                self.assertHonest(f)
+                self.assertEqual((s.connections, f.wait("heartbeat", bad_frames=1)["drops"]), (1, 0))
+
+    def test_unusable_levels_and_a_new_publisher(self):
+        cases = {"unusable": change(2, "1", "5"), "epoch_changed": change(2, "0.42", "5", epoch="e2"),
+                 "sequence_lost": json.dumps({"event_type": "price_change", "price_changes": [{"asset_id": TOKEN, "price": "0.42", "size": "1", "side": "BUY"}]})}
+        for reason, frame in cases.items():
+            def script(ws, n):
+                subscribed(ws)
+                ws.send(snapshot(1))
+                ws.send(frame)
+                self.until_resubscribed(ws)
+                ws.send(snapshot(3, epoch="e2"))
+                time.sleep(5)
+            with self.subTest(reason), Server(script=script) as s, Feed(s) as f:
+                f.send("add", TOKEN)
+                f.wait("status", state="stale", reason=reason)
+                f.wait("book", sequence=3)
+                self.assertHonest(f)
+
+    def test_a_tick_change(self):
+        def script(ws, n):
+            subscribed(ws)
+            ws.send(snapshot(1))
+            time.sleep(0.4)
+            ws.send(json.dumps({"event_type": "tick_size_change", "asset_id": TOKEN, "old_tick_size": "0.01", "new_tick_size": "0.001", "timestamp": "2"}))
+            time.sleep(10)
+        with Server(script=script) as s, Feed(s) as f:
+            f.send("add", TOKEN)
+            self.assertEqual(f.wait("book")["tick_size"], "0.01")
+            # No order moved, and the reader still has to learn of it.
+            self.assertEqual(f.wait("book", tick_size="0.001")["sequence"], 1)
+            self.assertEqual(f.all("status", state="stale"), [])
+
+    def test_a_resolved_market(self):
+        def script(ws, n):
+            subscribed(ws, OTHER)
+            ws.send(snapshot(1, epoch=f"e{n}"))
+            ws.send(snapshot(1, OTHER, epoch=f"e{n}"))
+            ws.send(json.dumps({"event_type": "market_resolved", "winning_asset_id": OTHER, "assets_ids": [TOKEN, OTHER]}))
+            ws.send(change(2, "0.45", "9", epoch=f"e{n}"))
+            time.sleep(1)
+            ws.cut()
+        with Server(script=script) as s, Feed(s) as f:
+            f.send("add", TOKEN, OTHER)
+            for t in (TOKEN, OTHER):
+                f.wait("status", state="resolved", token=t)
+                f.wait("book", token=t, stale=True)
+            f.wait("status", state="connected", count=2)
+            time.sleep(0.6)
+            for t in (TOKEN, OTHER):  # a later connection does not bring it back
+                self.assertEqual(len(f.all("status", state="resolved", token=t)), 1)
+                self.assertHonest(f, t)
+            self.assertEqual(f.all("book", sequence=2), [])
+
+    def test_add_and_remove_during_a_reconnect(self):
+        opened = []
+
+        def script(ws, n):
+            ws.wait(lambda t: t)
+            opened.append(ws.texts[0])
+            if n == 1:
+                ws.send(snapshot(1))
+                time.sleep(0.3)
+                return ws.cut()
+            ws.send(snapshot(1, OTHER, epoch="e2"))
+            time.sleep(10)
+        with Server(script=script) as s, Feed(s) as f:
+            f.send("add", TOKEN)
+            f.wait("status", state="disconnected")
+            f.send("add", OTHER)
+            f.send("remove", TOKEN)
+            f.send("resync")  # nothing to ask while disconnected, and no reason to drop again
+            f.wait("book", token=OTHER, generation=2)
+            self.assertIn(OTHER, opened[1])
+            self.assertNotIn(TOKEN, opened[1])
+            f.wait("heartbeat", tokens=1, synchronized=1, drops=1)
+            self.assertEqual(f.all("book", token=TOKEN, generation=2), [])
+
+    def test_removing_everything_and_starting_again(self):
+        def script(ws, n):
+            subscribed(ws)
+            ws.send(snapshot(1))
+            self.until_resubscribed(ws)
+            ws.send(snapshot(8))
+            time.sleep(10)
+        with Server(script=script) as s, Feed(s) as f:
+            f.send("add", TOKEN)
+            f.wait("book", sequence=1)
+            f.send("remove", TOKEN)
+            f.wait("heartbeat", tokens=0)
+            f.send("add", TOKEN)
+            f.wait("book", sequence=8)
+            self.assertEqual(s.connections, 1)
+
+    def test_a_token_without_a_snapshot_does_not_cost_the_others(self):
+        def script(ws, n):
+            subscribed(ws, OTHER)
+            ws.send(snapshot(1))
+            self.until_resubscribed(ws, 20)
+            ws.send(snapshot(1, OTHER))
+            time.sleep(10)
+        with Server(script=script) as s, Feed(s) as f:
+            f.send("add", TOKEN, OTHER)
+            f.wait("status", state="stale", token=OTHER, reason="no_snapshot", seconds=20)
+            f.wait("book", token=OTHER)
+            self.assertNotIn("stale", self.story(f))
+            self.assertEqual(s.connections, 1)
+
+
 class Ending(unittest.TestCase):
     def quiet(self, ws, n):
         subscribed(ws)
