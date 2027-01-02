@@ -40,4 +40,6 @@ exit code 2.
   `resynchronizing`, and `reason` says why it dropped. Books printed before `disconnected`, or for
   the token named by `resynchronizing`, are out of date until the next `book`.
 
+`feed` has its own schema, `polyblood.feed.v1`, described in [feed.md](feed.md).
+
 `elapsed_us` is monotonic time since the stream began. `source_time_ms` is upstream's clock.

@@ -57,6 +57,14 @@ quote changes.
 | R | request a fresh snapshot |
 | H | help |
 
+## Feed another program
+
+```sh
+polyblood feed
+```
+
+JSON commands in, JSON lines out. Tokens can change while it runs. [How it works](feed.md).
+
 ## Record and replay
 
 ```sh

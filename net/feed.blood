@@ -9,6 +9,9 @@ pub struct FeedOptions {
     pub link: polyblood.LinkConfig = polyblood.LinkConfig {},
     pub max_frame_bytes: u64 = 4_194_304,
     pub connect_timeout_ms: u64 = 10_000,
+    /// Keep a connection while any book is live. Otherwise one token that never gets its snapshot
+    /// makes every token reconnect; the caller must then retry that token itself.
+    pub tolerate_missing: bool = false,
 }
 
 /// What [[Feed.next]] did.
@@ -48,8 +51,15 @@ pub fn check_tokens(tokens: [str]) fails { Error } {
 /// A feed for `tokens`. Nothing is sent until the first [[Feed.next]].
 pub fn Feed.new(c: Config, tokens: [str], move options: FeedOptions) -> Feed needs { std.sys.Clock } fails { Error } {
     check_tokens(tokens)?
+    let f = Feed.idle(c, options)
+    for t in tokens { f.session.add(t) }
+    f
+}
+
+/// A feed with no tokens yet. It connects once [[Feed.add]] gives it one.
+pub fn Feed.idle(c: Config, move options: FeedOptions) -> Feed needs { std.sys.Clock } {
     Feed {
-        session: polyblood.Session.new(tokens), link: polyblood.Link.new(options.link), conn: .None, options,
+        session: polyblood.Session.new([]), link: polyblood.Link.new(options.link), conn: .None, options,
         url: c.endpoints.stream.clone(), start_ns: std.sys.Clock.now(),
     }
 }
@@ -65,7 +75,37 @@ pub fn subscribe_text(tokens: [polyblood.TokenBook]) -> str {
     out
 }
 
-priv fn operation_text(token: str, operation: str) -> str { "{\"assets_ids\":[\"$token\"],\"operation\":\"$operation\"}" }
+priv fn operation_text(tokens: [str], operation: str) -> str {
+    let ids = ""
+    for t in tokens { ids.push(if ids.is_empty() { "\"$t\"" } else { ",\"$t\"" }) }
+    "{\"assets_ids\":[$ids],\"operation\":\"$operation\"}"
+}
+
+/// Whether a connection is open. Books may still be waiting for their snapshots.
+pub fn Feed.is_connected(f: Feed) -> bool { f.conn is .Some(_) }
+
+/// Tracks more tokens, on the open connection when there is one. They must pass [[check_tokens]]
+/// and not be tracked yet. Returns the drop when the connection failed.
+pub fn Feed.add(mut f: Feed, tokens: [str]) -> Option<Notice>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    for t in tokens { f.session.add(t) }
+    f.operate(tokens, "subscribe")
+}
+
+/// Stops tracking `tokens`; ones that are not tracked are skipped.
+pub fn Feed.remove(mut f: Feed, tokens: [str]) -> Option<Notice>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    for t in tokens { if f.session.find(t) is .Some(at) { f.session.remove(at) } }
+    f.operate(tokens, "unsubscribe")
+}
+
+priv fn Feed.operate(mut f: Feed, tokens: [str], operation: str) -> Option<Notice>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
+    // Without a connection there is nothing to tell: the next one subscribes to the whole list.
+    if f.conn is .None || tokens.len() == 0 { return .None }
+    if send(mut f, operation_text(tokens, operation)) is .Some(why) { return .Some(hang_up(mut f, .TransportError, why)) }
+    .None
+}
 
 /// Does the next thing the connection needs and reports it. Returns `Idle` once `until_us`
 /// passes, so a caller can redraw or check for keys between calls.
@@ -75,6 +115,9 @@ pub fn Feed.next(mut f: Feed, until_us: u64) -> Notice
         let now = f.now_us()
         if f.conn is .Some(_) {
             if lost_token(f.session) is .Some(at) { return f.resync(at) }
+        } else if f.session.tokens.len() == 0 {
+            if now < until_us { std.time.sleep(std.time.nanos((until_us - now) * 1000)) }
+            return .Idle
         }
         match f.link.poll(now) {
             .Stop => return .Stopped,
@@ -121,6 +164,11 @@ priv fn lost_token(s: polyblood.Session) -> Option<u64> {
         if !(s.tokens[i].sync is .Live | .Awaiting | .Resolved) { return .Some(i) }
     }
     .None
+}
+
+priv fn any_live(s: polyblood.Session) -> bool {
+    for t in s.tokens { if t.sync is .Live | .Resolved { return true } }
+    false
 }
 
 priv fn connect(mut f: Feed) -> Notice
@@ -185,7 +233,7 @@ priv fn receive(mut f: Feed, until_us: u64) -> Received
 priv fn deliver(mut f: Feed, move payload: str) -> Notice needs { std.sys.Clock } {
     let now = f.now_us()
     let done = try f.session.apply(payload, f.link.generation, now)
-    f.link.received(now, f.session.is_live())
+    f.link.received(now, f.session.is_live() || (f.options.tolerate_missing && any_live(f.session)))
     match done {
         .Ok(applied) => .Frame { payload, applied, refused: .None },
         .Err(e) => .Frame { payload, applied: polyblood.Applied {}, refused: .Some("$e") },
@@ -198,7 +246,7 @@ pub fn Feed.resync(mut f: Feed, at: u64) -> Notice
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let token = f.session.tokens[at].token.clone()
     for operation in ["unsubscribe", "subscribe"] {
-        if send(mut f, operation_text(token, operation)) is .Some(why) { return hang_up(mut f, .TransportError, why) }
+        if send(mut f, operation_text([token.clone()], operation)) is .Some(why) { return hang_up(mut f, .TransportError, why) }
     }
     f.session.await_snapshot(at)
     .Resync { token: at }

@@ -48,5 +48,6 @@ A book is `Live` only while every message since its snapshot is accounted for.
 
 Everything runs on one thread, in a pull loop. There is no internal queue. If the reader is slow,
 frames wait in the socket and TCP slows the sender; if it stays slow, the heartbeat ends the
-connection and the books start again from a snapshot. Decode buffers are reused, and frames, lines
+connection and the books start again from a snapshot. `feed` never waits for its
+reader and skips old books instead. Decode buffers are reused, and frames, lines
 and responses have size limits.

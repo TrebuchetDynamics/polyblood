@@ -68,7 +68,7 @@ class Arguments(Case):
         self.assertFalse(any(c["auth"] or c["mutates"] for c in caps["capabilities"]))
         names = json.loads(run("schema", "list", "--json").stdout)["names"]
         for n in names:
-            self.assertEqual(json.loads(run("schema", "show", n).stdout)["properties"]["kind"]["const"], n)
+            self.assertEqual(json.loads(run("schema", "show", n).stdout)["properties"]["kind"]["const"], n.removeprefix("feed."))
         self.assertEqual(run("schema", "show", "nope").returncode, 2)
 
     def test_committed_capabilities_match_the_build(self):
@@ -372,10 +372,11 @@ def flat(suite):
         yield from flat(t) if isinstance(t, unittest.TestSuite) else [t]
 
 
-if __name__ == "__main__":
+def run_all(module):
+    """Runs a module's tests, or those whose names contain the first argument, and exits."""
     # Each test owns its server, files and processes, so they can share the wall clock. The
     # terminal test forks, which is only safe while nothing else is running.
-    tests = [t for t in flat(unittest.defaultTestLoader.loadTestsFromModule(sys.modules[__name__])) if not sys.argv[1:] or sys.argv[1] in t.id()]
+    tests = [t for t in flat(unittest.defaultTestLoader.loadTestsFromModule(module)) if not sys.argv[1:] or sys.argv[1] in t.id()]
     alone = [t for t in tests if "live_screen" in t.id()]
 
     def one(t):
@@ -393,3 +394,7 @@ if __name__ == "__main__":
             print(f"FAIL {t.id()}\n{why}")
     print(f"{len(tests)} tests, {bad} failures, {skipped} skipped")
     sys.exit(1 if bad or not tests else 0)
+
+
+if __name__ == "__main__":
+    run_all(sys.modules[__name__])

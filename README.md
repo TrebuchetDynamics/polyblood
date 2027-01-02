@@ -72,6 +72,12 @@ polyblood replay session.ndjson --verify
 polyblood replay session.ndjson --until-ms 30000 --buy 100
 ```
 
+Give live books to another program, over standard input and output:
+
+```sh
+polyblood feed
+```
+
 Every command takes `--json`. The [CLI guide](docs/cli.md) covers the rest.
 
 ## Why trust the numbers
@@ -105,7 +111,7 @@ touch a file, a clock or the network.
 | For | Read |
 |---|---|
 | Users | [CLI](docs/cli.md) · [Estimates](docs/estimates.md) · [Troubleshooting](docs/troubleshooting.md) |
-| Scripts and agents | [JSON contracts](docs/json-contracts.md) · [Capture format](docs/recording-format.md) · [`capabilities.json`](capabilities.json) · [`AGENTS.md`](AGENTS.md) |
+| Scripts and agents | [Feed](docs/feed.md) · [JSON contracts](docs/json-contracts.md) · [Capture format](docs/recording-format.md) · [`capabilities.json`](capabilities.json) · [`AGENTS.md`](AGENTS.md) |
 | Developers | [SDK](docs/sdk.md) · [Architecture](docs/architecture.md) · [Specification](docs/SPEC.md) · [Decisions](docs/decisions/README.md) · [Testing](docs/testing.md) |
 | Learning Blood | [Twenty lessons](docs/learning-blood.md) · [What works](docs/blood-capabilities.md) · [What hurts](docs/language-limitations.md) |
 | Everyone | [Status](docs/implementation-status.md) · [Roadmap](docs/roadmap.md) · [Sibling projects](docs/ecosystem.md) |

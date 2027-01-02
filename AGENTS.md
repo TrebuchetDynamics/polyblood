@@ -11,6 +11,7 @@ scripts/blood check core net app       # fast; run after every edit
 scripts/blood test core                # one package's unit tests
 scripts/blood build --release app -o build/polyblood
 python3 tests/test_cli.py [substring]  # process tests, offline; build first
+python3 tests/test_feed.py [substring] # the same for `polyblood feed`
 scripts/check                          # everything CI runs
 ```
 
