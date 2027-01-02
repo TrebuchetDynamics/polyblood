@@ -156,6 +156,18 @@ pub fn Session.await_snapshot(mut s: Session, index: u64) {
     s.tokens[index].stats.resyncs += 1
 }
 
+/// Puts back a book that an earlier recording ended with. `payload` is an upstream `book` message,
+/// so it passes the same checks as a live one; a `standing` other than live then marks the book as
+/// not current. Counters start again at zero. False when the message is not about that token.
+pub fn Session.restore(mut s: Session, index: u64, payload: [u8], standing: Sync, now_us: u64) -> bool fails { WireError } {
+    let _ = s.apply(payload, s.generation, now_us)?
+    if !(s.tokens[index].sync is .Live) { return false }
+    s.tokens[index].sync = standing
+    s.tokens[index].stats = TokenStats {}
+    s.stats = SessionStats {}
+    true
+}
+
 /// Applies one raw frame received on connection `generation` at `now_us`.
 ///
 /// A frame that does not decode changes no book and fails. Within a message, a token's changes

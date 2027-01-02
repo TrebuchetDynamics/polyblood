@@ -21,6 +21,9 @@
 | 15 | `core` must perform no I/O | compiler, through `caps: []` |
 | 16 | `feed` must never drop a status or the newest book, must keep memory bounded, and must end with its input | `tests/test_feed.py` |
 | 17 | After any gap, drop, silence or bad frame, `feed` must mark the book stale until a new snapshot arrives | `tests/test_feed.py` |
+| 18 | A recording must stop, sealed, at its size limit and before the disk is full | `tests/test_cli.py` |
+| 19 | Each part of a split recording must replay and verify by itself, compressed or not | `core/replay_tests.blood`, `tests/test_cli.py` |
+| 20 | `feed` must write no files | `tests/test_feed.py` |
 
 Limits: 16 MiB per response, 4 MiB per frame, 16 MiB per capture line, prices from 0 to 1 dollar,
 10^12 shares per level.

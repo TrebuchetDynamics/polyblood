@@ -79,7 +79,7 @@ pub fn synthetic_capture(shape: SyntheticShape, version: str) -> Vec<str> fails 
     let tokens: Vec<str> = [SYNTHETIC_TOKEN.clone()]
     let s = Session.new(tokens)
     let w = CaptureWriter.new()
-    let out: Vec<str> = [CaptureWriter.header(version, "2026-01-01T00:00:00Z", "synthetic seed ${shape.seed}", tokens)]
+    let out: Vec<str> = [CaptureWriter.header(version, "2026-01-01T00:00:00Z", "synthetic seed ${shape.seed}", tokens, .None)]
     s.open(1)
     out.push(w.open(1, 0))
     let at: u64 = 0

@@ -3,7 +3,12 @@ namespace polyblood_cli
 
 /// How a live command ended.
 @derive(Copy, Eq, Show)
-pub enum Ending { Finished, Interrupted, GaveUp }
+pub enum Ending { Finished, Interrupted, GaveUp, Full, LowDisk }
+
+/// The word a recording's summary uses for it.
+pub fn Ending.label(e: Ending) -> str {
+    match e { .Finished => "finished", .Interrupted => "interrupted", .GaveUp => "gave_up", .Full => "size_limit", .LowDisk => "low_disk" }
+}
 
 @derive(Copy, Eq, Show)
 pub enum Display { Nothing, Json, Lines, Screen }
@@ -64,20 +69,19 @@ pub struct LivePlan {
     pub seconds: Option<u64>,
     pub refresh: u64,
     pub max_attempts: u64,
-    pub record: Option<str>,
-    pub record_json: bool,
+    pub record: Option<RecordPlan>,
 }
 
 pub struct LiveResult { pub ending: Ending, pub recording: Option<RecordingView> }
 
 /// Follows the plan's tokens until its time is up, the user stops it, or connecting fails for good.
 pub fn follow(plan: LivePlan, titles: Vec<str>) -> LiveResult
-    needs { std.sys.Host, tls.Tls, http.HostLookup, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Failure } {
+    needs { std.sys.Host, DiskSys, tls.Tls, http.HostLookup, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Failure } {
     let options = polyblood_net.FeedOptions { link: polyblood.LinkConfig { max_attempts: plan.max_attempts } }
     let config = polyblood_net.Config { endpoints: endpoints()? }
     match try polyblood_net.check_tokens(plan.tokens) { .Ok(_) => (), .Err(e) => fail Failure.of_net(e) }
     let rec: Option<Recorder> = match plan.record {
-        .Some(path) => .Some(Recorder.create(path, config.endpoints.stream, plan.tokens)?),
+        .Some(p) => .Some(Recorder.create(p, config.endpoints.stream, plan.tokens)?),
         .None => .None,
     }
     match move try polyblood_net.Feed.new(config, plan.tokens, options) {
@@ -92,7 +96,7 @@ pub fn follow(plan: LivePlan, titles: Vec<str>) -> LiveResult
             match move rec {
                 .None => LiveResult { ending: ended?, recording: .None },
                 .Some(r) => match ended {
-                    .Ok(ending) => LiveResult { ending, recording: .Some(r.finish(now, session)?) },
+                    .Ok(ending) => LiveResult { ending, recording: .Some(r.finish(now, session, ending.label())?) },
                     .Err(e) => { r.abandon(); fail e.clone() }
                 },
             }
@@ -104,21 +108,21 @@ priv fn past(plan: LivePlan, now_us: u64) -> bool {
     match plan.seconds { .Some(s) => now_us / 1_000_000 >= s, .None => false }
 }
 
-/// Writes `n` to the capture, when there is one.
-priv fn note(mut rec: Option<Recorder>, n: polyblood_net.Notice, f: polyblood_net.Feed) needs { std.sys.Fs, std.sys.Clock } fails { Failure } {
+/// Writes `n` to the capture, when there is one. The ending, if the recording has to stop here.
+priv fn note(mut rec: Option<Recorder>, n: polyblood_net.Notice, f: polyblood_net.Feed) -> Option<Ending> needs { std.sys.Fs, std.sys.Clock, DiskSys } fails { Failure } {
     let at = if n is .Frame { .. } { f.link.last_receive_us } else { f.now_us() }
     match move std.mem.replace(mut rec, .None) {
-        .None => (),
+        .None => .None,
         .Some(r) => {
-            let done = try r.note(n, at)
+            let done = try r.note(n, at, f.session)
             match move std.mem.replace(mut rec, .Some(move r)) { .Some(old) => old.abandon(), .None => () }
-            done?
+            match done? { .None => .None, .Some(.SizeLimit) => .Some(.Full), .Some(.LowDisk) => .Some(.LowDisk) }
         }
     }
 }
 
 priv fn plain_loop(mut f: polyblood_net.Feed, mut rec: Option<Recorder>, plan: LivePlan) -> Ending
-    needs { std.sys.Host, tls.Tls, http.HostLookup } fails { Failure } {
+    needs { std.sys.Host, DiskSys, tls.Tls, http.HostLookup } fails { Failure } {
     let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Failure.of_file(e) }
     let last: Vec<str> = []
     for _ in plan.tokens { last.push("") }
@@ -128,8 +132,9 @@ priv fn plain_loop(mut f: polyblood_net.Feed, mut rec: Option<Recorder>, plan: L
             let now = f.now_us()
             if past(plan, now) { break Ending.Finished }
             let n = f.next(now + 100_000)
-            note(mut rec, n, f)?
+            let full = note(mut rec, n, f)?
             if !(plan.show is .Nothing) { print_notice(f, n, plan.show, plan.depth, mut last)? }
+            if full is .Some(e) { break e }
             if n is .Stopped { break Ending.GaveUp }
         }
     }
@@ -267,7 +272,7 @@ priv fn row(s: ScreenState, l: polyblood.Level, widest: u64, cols: u64, code: st
 }
 
 priv fn screen_loop(mut f: polyblood_net.Feed, mut rec: Option<Recorder>, plan: LivePlan, titles: Vec<str>) -> Ending
-    needs { std.sys.Host, tls.Tls, http.HostLookup, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Failure } {
+    needs { std.sys.Host, DiskSys, tls.Tls, http.HostLookup, terminal.HostSys, std.os.Libc, std.os.ExitCleanup } fails { Failure } {
     let host = terminal.Host.open_options(terminal.HostOptions { mouse: false, kitty: false, probes: false })
     if host.status() != 0 {
         let _ = terminal.Host.close(move host)
@@ -283,7 +288,7 @@ priv fn screen_loop(mut f: polyblood_net.Feed, mut rec: Option<Recorder>, plan: 
             let now = f.now_us()
             if past(plan, now) { break Ending.Finished }
             let n = f.next(now + 15_000)
-            note(mut rec, n, f)?
+            if note(mut rec, n, f)? is .Some(e) { break e }
             if n is .Stopped { break Ending.GaveUp }
             if n is .Dropped { reason, .. } { state.note = "  last drop: ${reason.label()}" }
             let got = host.read(std.sys.Clock.now(), mut input)
@@ -296,7 +301,7 @@ priv fn screen_loop(mut f: polyblood_net.Feed, mut rec: Option<Recorder>, plan: 
                     .Freeze => { frozen = !frozen; draw_at = 0 }
                     .Resync => if f.link.state is .Live | .Recovering {
                         let r = f.resync(state.token)
-                        note(mut rec, r, f)?
+                        if note(mut rec, r, f)? is .Some(e) { stop = .Some(e) }
                     },
                     other => { state.press(other, plan.tokens.len()); draw_at = 0 }
                 }
@@ -318,5 +323,11 @@ priv fn screen_loop(mut f: polyblood_net.Feed, mut rec: Option<Recorder>, plan: 
 
 /// The text summary of a finished recording.
 pub fn recording_text(r: RecordingView) -> str {
-    "recorded ${r.frames} frames (${r.bytes} bytes, ${r.records} records) in ${r.elapsed_ms} ms to ${r.file}\n${r.drops} reconnects, ${r.resyncs} resyncs. Replay it with: polyblood replay ${r.file}\n"
+    let why = match r.stopped {
+        "size_limit" => "stopped at the size limit; --max-mb raises it\n",
+        "low_disk" => "stopped because the disk is filling up; --min-free-mb sets the limit\n",
+        _ => "",
+    }
+    let place = if r.files.len() > 1 { "${r.files.len()} files, the first being ${r.file}" } else { r.file.clone() }
+    "${why}recorded ${r.frames} frames (${r.bytes} bytes, ${r.records} records) in ${r.elapsed_ms} ms to $place\n${r.drops} reconnects, ${r.resyncs} resyncs. Replay it with: polyblood replay ${r.file}\n"
 }

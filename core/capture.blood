@@ -1,6 +1,9 @@
 /// `polyblood.capture.v1`: one JSON object per line, holding raw frames exactly as received plus
 /// connection boundaries, and ending with a digest of every book. Replaying the frames through
 /// the same session must reproduce those digests, which is how a capture proves itself.
+///
+/// A long recording may be split into parts. Every part after the first opens with a checkpoint of
+/// each book, so it replays and proves itself without the parts before it.
 namespace polyblood
 
 pub const CAPTURE_SCHEMA: str = "polyblood.capture.v1"
@@ -27,15 +30,19 @@ pub struct CaptureLine {
     @std.Json(omit_empty) pub started_at: Option<str> = .None,
     @std.Json(omit_empty) pub source: Option<str> = .None,
     @std.Json(omit_empty) pub tokens: Option<Vec<str>> = .None,
+    /// Which file of a split recording this is, from one. Absent in a recording kept in one file.
+    @std.Json(omit_empty) pub part: Option<u64> = .None,
     /// Counts from one, without gaps, over every line after the header.
     @std.Json(omit_empty) pub record: Option<u64> = .None,
     @std.Json(omit_empty) pub generation: Option<u64> = .None,
-    /// Monotonic microseconds since the capture began.
+    /// Monotonic microseconds since this file began.
     @std.Json(omit_empty) pub elapsed_us: Option<u64> = .None,
     @std.Json(omit_empty) pub payload: Option<str> = .None,
-    /// Position in `tokens` of a book being rebuilt.
+    /// Position in `tokens` of the book being rebuilt or restored.
     @std.Json(omit_empty) pub token: Option<u64> = .None,
     @std.Json(omit_empty) pub reason: Option<str> = .None,
+    /// Whether a restored book was `live`, `waiting` for a snapshot or `resolved`.
+    @std.Json(omit_empty) pub standing: Option<str> = .None,
     @std.Json(omit_empty) pub complete: Option<bool> = .None,
     @std.Json(omit_empty) pub books: Option<Vec<BookSeal>> = .None,
 }
@@ -60,11 +67,43 @@ priv fn line_of(line: CaptureLine) -> str {
     out
 }
 
-pub fn CaptureWriter.header(version: str, started_at: str, source: str, tokens: Vec<str>) -> str {
+pub fn CaptureWriter.header(version: str, started_at: str, source: str, tokens: Vec<str>, part: Option<u64>) -> str {
     line_of(CaptureLine {
         kind: "header", schema: .Some(CAPTURE_SCHEMA.clone()), polyblood: .Some(version.clone()),
-        started_at: .Some(started_at.clone()), source: .Some(source.clone()), tokens: .Some(tokens.clone()),
+        started_at: .Some(started_at.clone()), source: .Some(source.clone()), tokens: .Some(tokens.clone()), part,
     })
+}
+
+/// The book at `token` as an earlier part left it. A part starts with one of these for every token.
+pub fn CaptureWriter.checkpoint(mut w: CaptureWriter, s: Session, token: u64) -> str {
+    let t = s.tokens[token]
+    let standing = match t.sync { .Live => "live", .Resolved => "resolved", _ => "waiting" }
+    line_of(CaptureLine {
+        kind: "checkpoint", record: w.stamp(), generation: .Some(s.generation), elapsed_us: .Some(0), token: .Some(token),
+        standing: .Some(standing), payload: .Some(book_message(t)),
+    })
+}
+
+/// `t` as an upstream `book` message. Values this program does not know are left out.
+priv fn book_message(t: TokenBook) -> str {
+    let out = "{\"event_type\":\"book\",\"asset_id\":${std.json.encode(t.token)},\"timestamp\":\"${t.source_ms}\""
+    if t.epoch is .Some(e) { out.push(",\"epoch\":${std.json.encode(e)}") }
+    if t.seq is .Some(n) { out.push(",\"seq\":$n") }
+    if t.tick is .Some(p) { out.push(",\"tick_size\":\"${p.to_text()}\"") }
+    for (name, side) in [("bids", Side.Bid), ("asks", Side.Ask)] {
+        out.push(",\"$name\":[")
+        let n = t.book.count(side)
+        // Worst to best, the order the book keeps them in.
+        for i in 0..n {
+            if t.book.level(side, n - 1 - i) is .Some(l) {
+                out.push(if i == 0 { "" } else { "," })
+                out.push("{\"price\":\"${l.price.to_text()}\",\"size\":\"${l.shares.to_text()}\"}")
+            }
+        }
+        out.push("]")
+    }
+    out.push("}")
+    out
 }
 
 /// A connection opened: books of earlier generations are void.

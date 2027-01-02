@@ -15,8 +15,6 @@ pub struct ReplayView {
     pub books: Vec<QuoteView>,
 }
 
-priv const MAX_LINE: u64 = 16_777_216
-
 priv fn read_failure(e: polyblood.ReplayError) -> Failure {
     let why = match e.fault {
         .NotACapture => "this is not a Polyblood capture",
@@ -30,6 +28,7 @@ priv fn read_failure(e: polyblood.ReplayError) -> Failure {
         .TimeWentBack => "time runs backwards here",
         .WrongGeneration { expected, got } => "expected connection $expected but found $got",
         .UnknownToken { index } => "token position $index does not exist",
+        .BadCheckpoint => "a book checkpoint is damaged, missing or out of place",
         .AfterEnd => "there is data after the end of the capture",
     }
     Failure { code: "CAPTURE", message: "Record ${e.record}: $why", retryable: false, exit: EXIT_PROTOCOL }
@@ -40,10 +39,9 @@ pub fn replay(a: ReplayArgs) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.St
         .Some(x) => .Some((.Buy, num(try polyblood.Shares.parse(x))?)),
         .None => match a.sell { .Some(x) => .Some((.Sell, num(try polyblood.Shares.parse(x))?)), .None => .None },
     }
-    let fd = open_file(a.file, .Read)?
-    let lines = std.io.FdLineReader.new(move fd, a.file, std.io.Options { max_line_bytes: MAX_LINE, buffer_bytes: 262_144 })
+    let lines = CaptureFile.open(a.file)?
     let played = try play(mut lines, a)
-    std.io.FdLineReader.close_quiet(move lines)
+    CaptureFile.close(move lines)
     let r = played?
     let whole = r.finished
     if amount is .Some((action, shares)) {
@@ -87,17 +85,13 @@ priv fn replay_text(d: ReplayView) -> str {
     out
 }
 
-priv fn play(mut lines: std.io.FdLineReader, a: ReplayArgs) -> polyblood.Replay needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failure } {
+priv fn play(mut lines: CaptureFile, a: ReplayArgs) -> polyblood.Replay needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { Failure } {
     let r = polyblood.Replay.new()
     let start = std.sys.Clock.now()
     let stopped = false
     loop {
         if a.at is .Some(n) { if r.record >= n { stopped = true; break } }
-        let raw = lines.next_line_bytes() catch {
-            std.sys.IoError { kind, path } => fail Failure.of_file(std.sys.IoError { kind, path: path.clone() }),
-            std.io.TooLong { .. } => fail Failure { code: "CAPTURE", message: "Record ${r.record + 1} is longer than $MAX_LINE bytes.", retryable: false, exit: EXIT_PROTOCOL },
-        }
-        let .Some(line) = raw else { break }
+        let .Some(line) = lines.next(r.record + 1)? else { break }
         if a.until_ms is .Some(_) || a.speed is .Some(_) {
             match try polyblood.CaptureLine.parse(line) {
                 .Err(_) => (),
@@ -116,8 +110,8 @@ priv fn play(mut lines: std.io.FdLineReader, a: ReplayArgs) -> polyblood.Replay 
             e => {
                 // The last line of a file cut mid-write does not parse; that is a short capture, not a bad one.
                 if a.allow_partial && e.fault is .BadLine {
-                    let rest: Option<Option<Vec<u8>>> = try lines.next_line_bytes()
-                    if rest is .Some(.None) { stopped = true; break }
+                    let rest = try lines.next(r.record + 1)
+                    if rest is .Ok(.None) { stopped = true; break }
                 }
                 fail read_failure(e)
             }

@@ -137,6 +137,24 @@ pub struct TradesArgs {
     common: Common,
 }
 
+/// What keeps a recording from filling the disk.
+@derive(cli.Command)
+pub struct LimitArgs {
+    @cli.Command(help: "Stop a recording that reaches this many megabytes on disk; 0 for no limit", default: "1024")
+    max_mb: u64,
+    @cli.Command(help: "Start a new numbered file after this many megabytes; 0 keeps one file", default: "0")
+    rotate_mb: u64,
+    @cli.Command(help: "Stop a recording when less than this many megabytes are free; 0 never checks", default: "1024")
+    min_free_mb: u64,
+}
+
+pub fn LimitArgs.plan(a: LimitArgs, path: str) -> RecordPlan {
+    RecordPlan {
+        path: path.clone(), max_bytes: a.max_mb.saturating_mul(1_000_000), part_bytes: a.rotate_mb.saturating_mul(1_000_000),
+        min_free: a.min_free_mb.saturating_mul(1_000_000),
+    }
+}
+
 @derive(cli.Command)
 pub struct WatchArgs {
     @cli.Command(positional: true, help: "Outcome token ids")
@@ -147,8 +165,9 @@ pub struct WatchArgs {
     json: bool = false,
     @cli.Command(help: "Print plain lines even on a terminal")
     plain: bool = false,
-    @cli.Command(help: "Also record every frame to this new file")
+    @cli.Command(help: "Also record every frame to this new file; a name ending in .gz is compressed")
     record: Option<str> = .None,
+    limits: LimitArgs,
     @cli.Command(help: "Stop after this many seconds")
     seconds: Option<u64> = .None,
     @cli.Command(help: "Screen updates per second", default: "20")
@@ -167,8 +186,9 @@ pub struct FeedArgs {
 pub struct RecordArgs {
     @cli.Command(positional: true, help: "Outcome token ids")
     tokens: Vec<str>,
-    @cli.Command(short: "o", help: "New file to write; an existing file is never replaced")
+    @cli.Command(short: "o", help: "New file to write, compressed when its name ends in .gz; an existing file is never replaced")
     output: str,
+    limits: LimitArgs,
     @cli.Command(help: "Stop after this many seconds")
     seconds: Option<u64> = .None,
     @cli.Command(help: "Print the summary as JSON")

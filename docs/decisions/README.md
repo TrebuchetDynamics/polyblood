@@ -11,3 +11,4 @@
 9. [Flat, versioned JSON](009-flat-json.md)
 10. [Pin the toolchain by checksum](010-pinned-toolchain.md)
 11. [Other programs get a process, not a library](011-feed-process.md)
+12. [Recordings have limits, and parts that stand alone](012-recording-limits.md)

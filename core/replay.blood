@@ -16,6 +16,8 @@ pub enum ReplayFault {
     WrongGeneration { expected: u64, got: u64 },
     UnknownToken { index: u64 },
     AfterEnd,
+    /// A checkpoint is damaged, out of place, or missing for some token.
+    BadCheckpoint,
     /// A rebuilt book differs from the one the recorder sealed.
     SealMismatch { token: str, sealed: str, replayed: str },
     /// The capture stops without its `end` line.
@@ -30,6 +32,8 @@ pub struct ReplayError { pub record: u64, pub fault: ReplayFault }
 pub enum ReplayStep {
     Header,
     Opened { generation: u64 },
+    /// The book of this token was restored from an earlier part.
+    Restored { token: u64 },
     /// A frame was applied. `refused` frames were refused live as well.
     Frame { applied: Applied, refused: bool },
     Resync { token: u64 },
@@ -46,12 +50,14 @@ pub struct Replay {
     pub finished: bool,
     pub polyblood: str,
     pub started_at: str,
+    /// Checkpoints read so far; they may only come first.
+    priv restored: u64,
     priv started: bool,
 }
 
 pub fn Replay.new() -> Replay {
     Replay {
-        session: Session.new([]), record: 0, elapsed_us: 0, finished: false, polyblood: "", started_at: "", started: false,
+        session: Session.new([]), record: 0, elapsed_us: 0, finished: false, polyblood: "", started_at: "", restored: 0, started: false,
     }
 }
 
@@ -87,7 +93,22 @@ priv fn step(mut r: Replay, line: CaptureLine) -> ReplayStep fails { ReplayFault
     if got != r.record + 1 { fail .Discontinuity { expected: r.record + 1, got } }
     let elapsed = need_u64(line.elapsed_us, "elapsed_us")?
     if elapsed < r.elapsed_us { fail .TimeWentBack }
+    let first = r.record == r.restored
+    if line.kind != "checkpoint" && first && r.restored > 0 && r.restored != r.session.tokens.len() { fail .BadCheckpoint }
     let out: ReplayStep = match line.kind {
+        "checkpoint" => {
+            let g = need_u64(line.generation, "generation")?
+            let index = need_u64(line.token, "token")?
+            if !first || index != r.restored || index >= r.session.tokens.len() { fail .BadCheckpoint }
+            if index == 0 { r.session.open(g) } else if g != r.session.generation { fail .WrongGeneration { expected: r.session.generation, got: g } }
+            let .Some(payload) = line.payload else { fail .MissingField { field: "payload" } }
+            let .Some(standing) = line.standing else { fail .MissingField { field: "standing" } }
+            let sync: Sync = match standing { "live" => .Live, "waiting" => .Awaiting, "resolved" => .Resolved, _ => fail .BadCheckpoint }
+            let known = r.session.restore(index, payload, sync, elapsed) catch { _ => fail .BadCheckpoint }
+            if !known { fail .BadCheckpoint }
+            r.restored += 1
+            .Restored { token: index }
+        }
         "open" => {
             let g = need_u64(line.generation, "generation")?
             if g <= r.session.generation { fail .WrongGeneration { expected: r.session.generation.saturating_add(1), got: g } }

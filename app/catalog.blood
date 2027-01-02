@@ -77,7 +77,7 @@ pub fn schemas() -> Vec<(str, str, Vec<str>)> {
         ("history", "history", ["source", "token_id", "points", "next_cursor"]),
         ("trades", "trades", ["source", "condition_id", "trades", "next_cursor"]),
         ("status", "Connection changes in watch --json", ["state", "generation", "detail"]),
-        ("recording", "record --json", ["file", "records", "frames", "bytes", "elapsed_ms", "drops", "resyncs"]),
+        ("recording", "record --json", ["file", "files", "stopped", "records", "frames", "bytes", "elapsed_ms", "drops", "resyncs"]),
         ("replay", "replay --json", ["file", "records", "elapsed_us", "complete", "verified", "books"]),
         ("bench", "bench --json", ["build", "cpu", "results"]),
         ("doctor", "doctor --json", ["ok", "checks"]),
