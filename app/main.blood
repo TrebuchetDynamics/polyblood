@@ -33,6 +33,7 @@ priv fn run(cmd: Command) -> u8
         .Replay(a) => replay(a)?,
         .Bench(a) => bench(a)?,
         .Watch(a) => watch(a)?,
+        .Feed(a) => feed(a)?,
         .Record(a) => {
             let plan = LivePlan {
                 tokens: a.tokens.clone(), show: .Nothing, depth: 1, seconds: a.seconds, refresh: 1, max_attempts: 0,
@@ -98,6 +99,8 @@ priv fn wants_json(cmd: Command) -> bool {
         .Trades(a) => a.common.json,
         .Watch(a) => a.json,
         .Record(a) => a.json,
+        // It reports its own failures, in its own schema.
+        .Feed(_) => false,
         .Replay(a) => a.json,
         .Bench(a) => a.json,
         .Doctor(a) => a.json,
@@ -122,9 +125,11 @@ priv fn print_schema(cmd: SchemaCommand) needs { std.sys.Stdio } fails { Failure
             let out = ""
             if a.json {
                 for (kind, _, _) in schemas() { out.push(if out.is_empty() { "\"$kind\"" } else { ",\"$kind\"" }) }
+                for (kind, _, _) in feed_schemas() { out.push(",\"feed.$kind\"") }
                 out = "{\"schema\":\"$SCHEMA\",\"kind\":\"schemas\",\"names\":[$out]}\n"
             } else {
                 for (kind, about, _) in schemas() { out.push("${left(kind, 14)} $about\n") }
+                for (kind, about, _) in feed_schemas() { out.push("${left("feed.$kind", 14)} $about\n") }
             }
             file(try std.sys.Stdio.write_out(out))?
         }

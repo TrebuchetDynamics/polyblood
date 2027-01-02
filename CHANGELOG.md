@@ -3,6 +3,12 @@
 Versions follow [Semantic Versioning](https://semver.org). Before 1.0, a minor version may change
 the library API; `polyblood.v1` JSON and `polyblood.capture.v1` files only gain fields.
 
+## Unreleased
+
+- `feed` streams live books to another program as `polyblood.feed.v1` lines. Tokens can change while
+  it runs, and a slow reader costs old books only.
+- `Session.add` and `Session.remove`, `Feed.idle`, `Feed.add` and `Feed.remove`.
+
 ## 0.1.0
 
 First public release: a read-only alpha for Linux x86-64.

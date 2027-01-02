@@ -47,6 +47,7 @@ pub fn capabilities() -> CapabilitiesView {
             cap("price.history", "history", "data-api", "https"),
             cap("trade.list", "trades", "data-api", "https"),
             cap("stream.watch", "watch", "clob-market-channel", "wss"),
+            cap("stream.feed", "feed", "clob-market-channel", "wss"),
             cap("stream.record", "record", "clob-market-channel", "wss"),
             cap("replay.run", "replay", "local", "none"),
             cap("bench.run", "bench", "local", "none"),
@@ -85,13 +86,32 @@ pub fn schemas() -> Vec<(str, str, Vec<str>)> {
     ]
 }
 
+/// The same for every line `feed` prints. Their names start with `feed.`, because some kinds
+/// share a word with the documents above.
+pub fn feed_schemas() -> Vec<(str, str, Vec<str>)> {
+    [
+        ("ready", "The first line of feed", ["at", "version", "max_tokens", "depth", "book_every_ms", "heartbeat_every_ms"]),
+        ("book", "The newest book of one token", ["token", "generation", "epoch", "sequence", "synchronized", "stale", "tick_size", "upstream_time_ms", "received_at", "bids", "asks", "bid_levels", "ask_levels", "truncated"]),
+        ("status", "A change in the connection or in one token's standing", ["at", "state", "generation", "token", "reason", "detail"]),
+        ("heartbeat", "Sign of life and counters", ["at", "state", "generation", "last_received_at", "tokens", "synchronized", "frames", "bad_frames", "drops", "resyncs", "best_price_checks", "best_price_matches"]),
+        ("error", "A refused command or frame, or the reason feed ends", ["at", "error"]),
+    ]
+}
+
 /// A JSON Schema for the envelope of one document kind: the fields a reader may rely on.
 pub fn json_schema(name: str) -> Option<str> {
+    for (kind, about, fields) in feed_schemas() {
+        if name == "feed.$kind" { return .Some(envelope(FEED_SCHEMA, kind, about, fields)) }
+    }
     for (kind, about, fields) in schemas() {
         if kind != name { continue }
-        let required = "\"schema\",\"kind\""
-        for f in fields { required.push(",\"$f\"") }
-        return .Some("{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$$id\":\"polyblood.v1/$kind\",\"title\":\"$kind\",\"description\":\"$about\",\"type\":\"object\",\"properties\":{\"schema\":{\"const\":\"polyblood.v1\"},\"kind\":{\"const\":\"$kind\"}},\"required\":[$required],\"additionalProperties\":true}")
+        return .Some(envelope(SCHEMA, kind, about, fields))
     }
     .None
+}
+
+priv fn envelope(schema: str, kind: str, about: str, fields: [str]) -> str {
+    let required = "\"schema\",\"kind\""
+    for f in fields { required.push(",\"$f\"") }
+    "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"$$id\":\"$schema/$kind\",\"title\":\"$kind\",\"description\":\"$about\",\"type\":\"object\",\"properties\":{\"schema\":{\"const\":\"$schema\"},\"kind\":{\"const\":\"$kind\"}},\"required\":[$required],\"additionalProperties\":true}"
 }

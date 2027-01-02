@@ -19,6 +19,7 @@
 | 13 | Upstream text must not reach a terminal with control characters | `app/live_tests.blood`, `tests/test_cli.py` |
 | 14 | The live screen must restore the terminal | `tests/test_cli.py` |
 | 15 | `core` must perform no I/O | compiler, through `caps: []` |
+| 16 | `feed` must never drop a status or the newest book, must keep memory bounded, and must end with its input | `tests/test_feed.py` |
 
 Limits: 16 MiB per response, 4 MiB per frame, 16 MiB per capture line, prices from 0 to 1 dollar,
 10^12 shares per level.

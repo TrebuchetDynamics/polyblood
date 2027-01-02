@@ -116,6 +116,19 @@ test "frames of an earlier connection cannot touch the current one" {
     assert !out.changed && s.stats.old_generation == 1 && s.tokens[0].sync == .Awaiting
 }
 
+test "tokens can come and go without disturbing the others" {
+    let s = polyblood.Session.new([A])
+    s.open(1)
+    let _ = s.apply(snapshot(A, "e1", 41), 1, 10)?
+    s.add(B)
+    assert !s.is_live() && s.find(B) == .Some(1)
+    let _ = s.apply(snapshot(B, "e1", 41), 1, 11)?
+    s.remove(0)
+    assert s.is_live() && s.find(A) is .None && s.find(B) == .Some(0)
+    let _ = s.apply(changes([row(A, "BUY", "0.42", "1", "e1", 42), row(B, "BUY", "0.42", "1", "e1", 42)]), 1, 12)?
+    assert best(s, 0, .Bid) == "0.42x1" && s.stats.foreign == 1
+}
+
 test "a malformed frame changes nothing and says why" {
     let s = live()?
     let before = s.tokens[0].book.digest()

@@ -1,0 +1,413 @@
+/// `feed`: live books for another program. JSON commands arrive on standard input and
+/// `polyblood.feed.v1` lines leave on standard output.
+///
+/// One thread does everything and never blocks on the reader. Nothing waits in a queue except
+/// notices: a book is written out from the session at the moment the pipe has room for it, so a
+/// slow reader skips old books and always gets the newest.
+namespace polyblood_cli
+
+pub const FEED_SCHEMA: str = "polyblood.feed.v1"
+
+priv const DEPTH: u64 = 20
+priv const MAX_TOKENS: u64 = 200
+priv const MAX_COMMAND: u64 = 65_536
+/// Notices a reader may leave unread before it counts as gone.
+priv const MAX_NOTICES: u64 = 4096
+/// A pipe that reports room always takes this much without blocking (`PIPE_BUF`).
+priv const CHUNK: u64 = 4096
+priv const BOOK_EVERY_US: u64 = 250_000
+priv const BEAT_EVERY_US: u64 = 1_000_000
+priv const STEP_US: u64 = 25_000
+priv const FIRST_RETRY_US: u64 = 15_000_000
+priv const MAX_RETRY_US: u64 = 240_000_000
+
+@derive(std.Json)
+priv struct ReadyLine {
+    schema: str, kind: str, at: str, version: str, max_tokens: u64, depth: u64, book_every_ms: u64, heartbeat_every_ms: u64,
+}
+
+@derive(std.Json)
+priv struct BookLine {
+    schema: str, kind: str, token: str, generation: u64,
+    /// Sequence numbers compare only within one epoch.
+    epoch: Option<str>, sequence: Option<u64>,
+    synchronized: bool, stale: bool,
+    tick_size: Option<str>,
+    upstream_time_ms: Option<u64>,
+    received_at: str,
+    bids: Vec<LevelView>, asks: Vec<LevelView>, bid_levels: u64, ask_levels: u64, truncated: bool,
+}
+
+@derive(std.Json)
+priv struct StatusLine {
+    schema: str, kind: str, at: str, state: str, generation: u64,
+    /// Null when the status is about the connection, and so about every token.
+    token: Option<str>,
+    reason: Option<str>, detail: Option<str>,
+}
+
+@derive(std.Json)
+priv struct HeartbeatLine {
+    schema: str, kind: str, at: str, state: str, generation: u64, last_received_at: Option<str>,
+    tokens: u64, synchronized: u64, frames: u64, bad_frames: u64, drops: u64, resyncs: u64,
+    /// Best prices upstream reported beside its changes, and how many equalled the rebuilt book's.
+    best_price_checks: u64, best_price_matches: u64,
+}
+
+@derive(std.Json)
+priv struct FeedFault { code: str, message: str, fatal: bool }
+
+@derive(std.Json)
+priv struct FaultLine { schema: str, kind: str, at: str, error: FeedFault }
+
+@derive(std.Json)
+priv struct OrderLine { command: str, tokens: Option<Vec<str>> = .None }
+
+/// One command from standard input.
+@derive(Eq, Show)
+pub enum Order {
+    Add(Vec<str>),
+    Remove(Vec<str>),
+    /// Every token when empty.
+    Resync(Vec<str>),
+    Stop,
+}
+
+pub fn Order.parse(line: [u8]) -> Order fails { Failure } {
+    let o = std.json.decode_bytes<OrderLine>(line) catch { _ => fail Failure.usage("a command must be one JSON object with a command and its tokens") }
+    let named = o.tokens is .Some(_)
+    let tokens = o.tokens.clone() ?? []
+    if tokens.len() > 0 { match try polyblood_net.check_tokens(tokens) { .Ok(_) => (), .Err(e) => fail Failure.of_net(e) } }
+    let some = tokens.len() > 0
+    if o.command == "stop" { return .Stop }
+    if o.command == "resync" && (some || !named) { return .Resync(tokens) }
+    if o.command == "add" && some { return .Add(tokens) }
+    if o.command == "remove" && some { return .Remove(tokens) }
+    if o.command == "add" || o.command == "remove" || o.command == "resync" { fail Failure.usage("${o.command} needs at least one token") }
+    fail Failure.usage("the commands are add, remove, resync and stop")
+}
+
+/// What the reader has been told about the token at the same position in the session.
+priv struct Told {
+    live: bool = false,
+    resolved: bool = false,
+    updated_us: u64 = 0,
+    tick: Option<polyblood.Price> = .None,
+    /// The book changed since it was last written out.
+    due: bool = false,
+    /// When to ask again for a snapshot that has not come, and how long to wait after that.
+    retry_at_us: u64,
+    retry_us: u64 = FIRST_RETRY_US,
+}
+
+priv struct Desk {
+    told: Vec<Told> = [],
+    /// Lines that are never dropped, oldest first. The flag marks a heartbeat.
+    notices: std.VecDeque<(bool, str)>,
+    beat_waiting: bool = false,
+    beat_at_us: u64 = 0,
+    /// Tokens whose books go out in this round.
+    round: std.VecDeque<str>,
+    round_at_us: u64 = 0,
+    /// The line being written, and how much of it is out.
+    line: Vec<u8> = [],
+    written: u64 = 0,
+    /// Counters of tokens that are no longer tracked.
+    resyncs: u64 = 0, checks: u64 = 0, matches: u64 = 0,
+}
+
+/// UTC to the millisecond, `ago_us` before now.
+priv fn utc_ago(ago_us: u64) -> str needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns - ago_us.to_i64() * 1000
+    std.time.format_rfc3339(std.time.Timestamp { ns: ns - ns % 1_000_000 })
+}
+
+priv fn Desk.tell(mut d: Desk, move line: str) fails { Failure } {
+    if d.notices.len() >= MAX_NOTICES {
+        fail Failure { code: "READER_STALLED", message: "The reader left $MAX_NOTICES notices unread.", retryable: false, exit: EXIT_FILE }
+    }
+    line.push("\n")
+    d.notices.push_back((false, move line))
+}
+
+priv fn Desk.status(mut d: Desk, f: polyblood_net.Feed, state: str, token: Option<str>, reason: Option<str>, detail: Option<str>)
+    needs { std.sys.Clock } fails { Failure } {
+    d.tell(std.json.encode(StatusLine {
+        schema: FEED_SCHEMA.clone(), kind: "status", at: utc_ago(0), state: state.clone(), generation: f.link.generation,
+        token: token.clone(), reason: reason.clone(), detail: detail.clone(),
+    }))?
+}
+
+priv fn fault_line(e: Failure, fatal: bool) -> str needs { std.sys.Clock } {
+    std.json.encode(FaultLine {
+        schema: FEED_SCHEMA.clone(), kind: "error", at: utc_ago(0),
+        error: FeedFault { code: e.code.clone(), message: e.message.clone(), fatal },
+    })
+}
+
+priv fn book_line(t: polyblood.TokenBook, generation: u64, now_us: u64) -> str needs { std.sys.Clock } {
+    let live = t.sync is .Live
+    let bids = t.book.count(.Bid)
+    let asks = t.book.count(.Ask)
+    std.json.encode(BookLine {
+        schema: FEED_SCHEMA.clone(), kind: "book", token: t.token.clone(), generation,
+        epoch: t.epoch.clone(), sequence: t.seq, synchronized: live, stale: !live,
+        tick_size: match t.tick { .Some(x) => .Some(x.to_text()), .None => .None },
+        upstream_time_ms: if t.source_ms > 0 { .Some(t.source_ms) } else { .None },
+        received_at: utc_ago(now_us.saturating_sub(t.updated_us)),
+        bids: levels_view(t.book, .Bid, DEPTH), asks: levels_view(t.book, .Ask, DEPTH),
+        bid_levels: bids, ask_levels: asks, truncated: bids > DEPTH || asks > DEPTH,
+    })
+}
+
+priv fn Desk.beat(mut d: Desk, f: polyblood_net.Feed, now: u64) needs { std.sys.Clock } {
+    if d.beat_waiting || now < d.beat_at_us { return }
+    d.beat_at_us = now + BEAT_EVERY_US
+    let (live, resyncs, checks, matches) = (0u64, d.resyncs, d.checks, d.matches)
+    for t in f.session.tokens {
+        if t.sync is .Live { live += 1 }
+        resyncs += t.stats.resyncs
+        checks += t.stats.top_checks
+        matches += t.stats.top_matches
+    }
+    let line = std.json.encode(HeartbeatLine {
+        schema: FEED_SCHEMA.clone(), kind: "heartbeat", at: utc_ago(0), state: f.link.state.label(), generation: f.link.generation,
+        last_received_at: if f.session.stats.frames > 0 { .Some(utc_ago(now.saturating_sub(f.link.last_receive_us))) } else { .None },
+        tokens: f.session.tokens.len(), synchronized: live, frames: f.session.stats.frames, bad_frames: f.session.stats.invalid_frames,
+        drops: f.link.drops, resyncs, best_price_checks: checks, best_price_matches: matches,
+    })
+    line.push("\n")
+    d.beat_waiting = true
+    d.notices.push_back((true, move line))
+}
+
+/// Tells the reader about every token whose standing changed, and marks changed books as due.
+/// `why` explains a book that is waiting for a snapshot someone asked for.
+priv fn Desk.compare(mut d: Desk, f: polyblood_net.Feed, why: str) needs { std.sys.Clock } fails { Failure } {
+    for i in 0..d.told.len() {
+        let t = f.session.tokens[i]
+        let live = t.sync is .Live
+        if live != d.told[i].live || (t.sync is .Resolved && !d.told[i].resolved) {
+            d.told[i].live = live
+            d.told[i].due = t.updated_us > 0
+            if live {
+                d.told[i].retry_us = FIRST_RETRY_US
+                d.status(f, "synchronized", .Some(t.token.clone()), .None, .None)?
+            } else {
+                d.told[i].retry_at_us = f.now_us() + FIRST_RETRY_US
+                let detail: Option<str> = if t.sync is .Gap { expected, got } { .Some("expected $expected, got $got") } else { .None }
+                if t.sync is .Resolved {
+                    d.told[i].resolved = true
+                    d.status(f, "resolved", .Some(t.token.clone()), .None, .None)?
+                } else {
+                    d.status(f, "stale", .Some(t.token.clone()), .Some(if t.sync is .Awaiting { why.clone() } else { t.sync.label() }), detail)?
+                }
+            }
+        }
+        if t.updated_us != d.told[i].updated_us || t.tick != d.told[i].tick {
+            d.told[i].updated_us = t.updated_us
+            d.told[i].tick = t.tick
+            d.told[i].due = t.updated_us > 0
+        }
+    }
+}
+
+/// Everything one feed event means for the reader.
+priv fn Desk.note(mut d: Desk, mut f: polyblood_net.Feed, n: polyblood_net.Notice) needs { std.sys.Host, tls.Tls } fails { Failure } {
+    match n {
+        .Opened { .. } => d.status(f, "connected", .None, .None, .None)?,
+        .Dropped { reason, detail, .. } => {
+            // One line covers every token, so none gets its own.
+            for i in 0..d.told.len() {
+                if d.told[i].live { d.told[i].due = true }
+                d.told[i].live = false
+            }
+            d.status(f, "disconnected", .None, .Some(reason.label()), if detail.is_empty() { .None } else { .Some(detail.clone()) })?
+        }
+        .Frame { refused, .. } => {
+            d.compare(f, "resync")?
+            if refused is .Some(why) {
+                d.tell(fault_line(Failure { code: "BAD_FRAME", message: "A frame from upstream was refused: $why", retryable: true, exit: 0 }, false))?
+                // It may have held a change, and a quiet market would take long to show the gap.
+                d.rebuild(mut f, [], "bad_frame")?
+            }
+        }
+        .Resync { .. } => d.compare(f, "resync")?,
+        .Stopped => fail Failure { code: "CONNECT", message: "The stream could not be reached.", retryable: true, exit: EXIT_NETWORK },
+        .Idle => (),
+    }
+}
+
+priv fn is_listed(tokens: [str], token: str) -> bool {
+    for t in tokens { if t == token { return true } }
+    false
+}
+
+/// Requests fresh snapshots of `tokens`, or of every live one when empty. While disconnected
+/// there is nothing to ask for: the next connection starts every book again.
+priv fn Desk.rebuild(mut d: Desk, mut f: polyblood_net.Feed, tokens: [str], why: str) needs { std.sys.Host, tls.Tls } fails { Failure } {
+    for i in 0..d.told.len() {
+        if !f.is_connected() { return }
+        let t = f.session.tokens[i]
+        if t.sync is .Resolved || (tokens.len() == 0 && !(t.sync is .Live)) { continue }
+        if tokens.len() > 0 && !is_listed(tokens, t.token) { continue }
+        let n = f.resync(i)
+        if n is .Dropped { .. } { d.note(mut f, n)? } else { d.compare(f, why)? }
+    }
+}
+
+/// Asks again for snapshots that are overdue, each time after a longer wait.
+priv fn Desk.retry(mut d: Desk, mut f: polyblood_net.Feed, now: u64) needs { std.sys.Host, tls.Tls } fails { Failure } {
+    // While no book is live, the link's own snapshot timeout is in charge.
+    for i in 0..d.told.len() {
+        if !(f.link.state is .Live) { return }
+        if d.told[i].live || d.told[i].resolved || now < d.told[i].retry_at_us { continue }
+        d.told[i].retry_us = std.num.min(d.told[i].retry_us * 2, MAX_RETRY_US)
+        d.told[i].retry_at_us = now + d.told[i].retry_us
+        d.status(f, "stale", .Some(f.session.tokens[i].token.clone()), .Some("no_snapshot"), .None)?
+        let n = f.resync(i)
+        if n is .Dropped { .. } { d.note(mut f, n)? }
+    }
+}
+
+/// Carries out one command. A wrong one changes nothing and is answered with an error line.
+priv fn Desk.obey(mut d: Desk, mut f: polyblood_net.Feed, o: Order) needs { std.sys.Host, tls.Tls } fails { Failure } {
+    match o {
+        .Stop => (),
+        .Add(tokens) => {
+            let fresh: Vec<str> = []
+            for t in tokens { if f.session.find(t) is .None { fresh.push(t.clone()) } }
+            if d.told.len() + fresh.len() > MAX_TOKENS {
+                d.tell(fault_line(Failure.usage("at most $MAX_TOKENS tokens can be followed"), false))?
+                return
+            }
+            let retry_at_us = f.now_us() + FIRST_RETRY_US
+            for _ in fresh { d.told.push(Told { retry_at_us }) }
+            let dropped = f.add(fresh)
+            for t in tokens { d.status(f, "added", .Some(t.clone()), .None, .None)? }
+            if dropped is .Some(n) { d.note(mut f, n)? }
+        }
+        .Remove(tokens) => {
+            for t in tokens {
+                let .Some(at) = f.session.find(t) else { continue }
+                let stats = f.session.tokens[at].stats
+                d.resyncs += stats.resyncs
+                d.checks += stats.top_checks
+                d.matches += stats.top_matches
+                let _ = d.told.try_remove(at)
+                let dropped = f.remove([t.clone()])
+                if dropped is .Some(n) { d.note(mut f, n)? }
+            }
+            for t in tokens { d.status(f, "removed", .Some(t.clone()), .None, .None)? }
+        }
+        .Resync(tokens) => d.rebuild(mut f, tokens, "resync")?,
+    }
+}
+
+/// Puts the next line in place: notices first, then the books of this round. Every due book of
+/// a round is taken from the same session, so both outcomes of a market leave together.
+priv fn Desk.load(mut d: Desk, f: polyblood_net.Feed, now: u64) -> bool needs { std.sys.Clock } {
+    d.written = 0
+    d.line = []
+    if d.notices.pop_front() is .Some((beat, line)) {
+        if beat { d.beat_waiting = false }
+        d.line = std.bytes.of_str(line)
+        return true
+    }
+    if d.round.is_empty() && now >= d.round_at_us {
+        for i in 0..d.told.len() { if d.told[i].due { d.round.push_back(f.session.tokens[i].token.clone()) } }
+    }
+    while d.round.pop_front() is .Some(token) {
+        d.round_at_us = now + BOOK_EVERY_US
+        let .Some(at) = f.session.find(token) else { continue }
+        d.told[at].due = false
+        let line = book_line(f.session.tokens[at], f.link.generation, now)
+        line.push("\n")
+        d.line = std.bytes.of_str(line)
+        return true
+    }
+    false
+}
+
+/// Whether descriptor `fd` is ready, closed or broken: anything but "would block".
+priv fn is_ready(fd: i32, events: i16) -> bool needs { std.os.Libc } {
+    let batch = std.os.poll_batch(fd, events)
+    (std.os.Libc.poll(mut batch, std.ffi.CNfds.from_u64(1), 0) ?? 0) > 0
+}
+
+/// Writes as much as the reader has room for.
+priv fn Desk.pump(mut d: Desk, f: polyblood_net.Feed) needs { std.sys.Clock, std.sys.Stdio, std.os.Libc } fails { Failure } {
+    loop {
+        if d.written >= d.line.len() { if !d.load(f, f.now_us()) { return } }
+        if !is_ready(1, std.os.POLLOUT) { return }
+        let end = std.num.min(d.written + CHUNK, d.line.len())
+        file(try std.sys.Stdio.write_out_no_sigpipe(d.line.view_of()[d.written..end]))?
+        d.written = end
+    }
+}
+
+/// Reads what is waiting on standard input and carries out each whole line. Returns why to stop.
+priv fn Desk.listen(mut d: Desk, mut f: polyblood_net.Feed, mut input: std.bytes.Bytes) -> Option<str>
+    needs { std.sys.Host, tls.Tls, std.os.Libc } fails { Failure } {
+    if !is_ready(0, std.os.POLLIN) { return .None }
+    if file(try std.sys.Stdio.read_in_max(mut input, MAX_COMMAND))? == 0 { return .Some("input_closed") }
+    let from: u64 = 0
+    loop {
+        let end = std.bytes.find_byte(input, from, input.len(), '\n')
+        if end == input.len() { break }
+        let line = std.bytes.trim_ascii(input.view_of()[from..end]).to_vec()
+        from = end + 1
+        if line.is_empty() { continue }
+        match try Order.parse(line) {
+            .Ok(.Stop) => return .Some("command"),
+            .Ok(o) => d.obey(mut f, o)?,
+            .Err(e) => d.tell(fault_line(e, false))?,
+        }
+    }
+    input.consume(from)
+    if input.len() > MAX_COMMAND { fail Failure.usage("a command line is longer than $MAX_COMMAND bytes") }
+    .None
+}
+
+pub fn feed(a: FeedArgs) -> u8 needs { std.sys.Host, tls.Tls, http.HostLookup, std.os.Libc } fails { Failure } {
+    if a.silence_seconds < 2 || a.silence_seconds > 3600 { fail Failure.usage("--silence-seconds must be from 2 to 3600.") }
+    let config = polyblood_net.Config { endpoints: endpoints()? }
+    let signals = std.sys.Signals.open([.Int, .Term]) catch { e => fail Failure.of_file(e) }
+    let f = polyblood_net.Feed.idle(config, polyblood_net.FeedOptions {
+        link: polyblood.LinkConfig {
+            heartbeat_timeout_us: a.silence_seconds * 1_000_000, ping_every_us: std.num.min(a.silence_seconds / 2, 10) * 1_000_000,
+        },
+        // Nothing else happens while a connection is being made, so do not wait long for one.
+        connect_timeout_ms: 5_000, tolerate_missing: true,
+    })
+    let d = Desk { notices: std.VecDeque.new(), round: std.VecDeque.new() }
+    let out: Result<u8, Failure> = try {
+        d.tell(std.json.encode(ReadyLine {
+            schema: FEED_SCHEMA.clone(), kind: "ready", at: utc_ago(0), version: polyblood_net.VERSION.clone(), max_tokens: MAX_TOKENS, depth: DEPTH,
+            book_every_ms: BOOK_EVERY_US / 1000, heartbeat_every_ms: BEAT_EVERY_US / 1000,
+        }))?
+        let input = std.bytes.Bytes.new()
+        loop {
+            let stop: Option<str> = .None
+            if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { stop = .Some("signal") } else { stop = d.listen(mut f, mut input)? }
+            if stop is .Some(why) {
+                d.status(f, "stopped", .None, .Some(why.clone()), .None)?
+                break if why == "signal" { EXIT_INTERRUPTED } else { EXIT_OK }
+            }
+            let now = f.now_us()
+            d.beat(f, now)
+            d.retry(mut f, now)?
+            d.pump(f)?
+            let n = f.next(now + STEP_US)
+            d.note(mut f, n)?
+        }
+    }
+    // One last try for what a reader that keeps up should still see.
+    for t in mut d.told { t.due = false }
+    d.round.clear()
+    if out is .Err(e) { d.notices.push_back((false, "${fault_line(e, true)}\n")) }
+    let _ = try d.pump(f)
+    let _ = polyblood_net.Feed.close(move f)
+    let _ = try std.sys.Signals.close(move signals)
+    out?
+}

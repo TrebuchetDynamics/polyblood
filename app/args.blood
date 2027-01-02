@@ -158,6 +158,12 @@ pub struct WatchArgs {
 }
 
 @derive(cli.Command)
+pub struct FeedArgs {
+    @cli.Command(help: "Reconnect when upstream has been silent for this many seconds, from 2 to 3600", default: "25")
+    silence_seconds: u64,
+}
+
+@derive(cli.Command)
 pub struct RecordArgs {
     @cli.Command(positional: true, help: "Outcome token ids")
     tokens: Vec<str>,
@@ -267,6 +273,8 @@ pub enum Command {
     Trades(TradesArgs),
     @cli.Command(help: "Follow live books")
     Watch(WatchArgs),
+    @cli.Command(help: "Stream books to another program: JSON commands in, JSON lines out")
+    Feed(FeedArgs),
     @cli.Command(help: "Record live frames for replay")
     Record(RecordArgs),
     @cli.Command(help: "Replay a capture offline")

@@ -20,6 +20,14 @@ pub enum Sync {
     Resolved,
 }
 
+/// A stable lower-case word for logs and JSON.
+pub fn Sync.label(s: Sync) -> str {
+    match s {
+        .Awaiting => "awaiting_snapshot", .Live => "live", .Gap { .. } => "gap", .EpochChanged => "epoch_changed",
+        .SequenceLost => "sequence_lost", .Unusable => "unusable", .Resolved => "resolved",
+    }
+}
+
 /// The last trade seen on a token.
 @derive(Copy, Eq, Show)
 pub struct Trade { pub price: Price, pub shares: Shares, pub side: Side, pub timestamp_ms: u64 }
@@ -93,15 +101,21 @@ pub struct Session {
 
 /// A session tracking `tokens`, with no connection yet.
 pub fn Session.new(tokens: [str]) -> Session {
-    let rows: Vec<TokenBook> = []
-    for t in tokens {
-        rows.push(TokenBook {
-            token: t.clone(), book: Book.empty(), sync: .Awaiting, epoch: .None, seq: .None, tick: .None,
-            last_trade: .None, source_ms: 0, updated_us: 0, stats: TokenStats {}, plan: Plan {},
-        })
-    }
-    Session { tokens: rows, generation: 0, stats: SessionStats {}, frame: Frame.empty() }
+    let s = Session { tokens: [], generation: 0, stats: SessionStats {}, frame: Frame.empty() }
+    for t in tokens { s.add(t) }
+    s
 }
+
+/// Tracks one more token, last in [[Session.tokens]]. Its book waits for a snapshot.
+pub fn Session.add(mut s: Session, token: str) {
+    s.tokens.push(TokenBook {
+        token: token.clone(), book: Book.empty(), sync: .Awaiting, epoch: .None, seq: .None, tick: .None,
+        last_trade: .None, source_ms: 0, updated_us: 0, stats: TokenStats {}, plan: Plan {},
+    })
+}
+
+/// Forgets the token at `index`; later ones move down by one place.
+pub fn Session.remove(mut s: Session, index: u64) { let _ = s.tokens.try_remove(index) }
 
 /// Starts a new connection. Every book waits for a fresh snapshot; nothing carries over.
 pub fn Session.open(mut s: Session, generation: u64) {
